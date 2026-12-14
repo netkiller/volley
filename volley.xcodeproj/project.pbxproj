@@ -1,0 +1,549 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 110;
+	objects = {
+
+/* Begin PBXContainerItemProxy section */
+		B57799A230CFDF2600381B82 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = B577998A30CFDF2400381B82 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = B577999130CFDF2400381B82;
+			remoteInfo = volley;
+		};
+		B57799AC30CFDF2600381B82 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = B577998A30CFDF2400381B82 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = B577999130CFDF2400381B82;
+			remoteInfo = volley;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXFileReference section */
+		B577999230CFDF2400381B82 /* volley.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = volley.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		B57799A130CFDF2600381B82 /* volleyTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = volleyTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		B57799AB30CFDF2600381B82 /* volleyUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = volleyUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFileSystemSynchronizedRootGroup section */
+		B577999430CFDF2400381B82 /* volley */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = volley;
+			sourceTree = "<group>";
+		};
+		B57799A430CFDF2600381B82 /* volleyTests */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = volleyTests;
+			sourceTree = "<group>";
+		};
+		B57799AE30CFDF2600381B82 /* volleyUITests */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = volleyUITests;
+			sourceTree = "<group>";
+		};
+/* End PBXFileSystemSynchronizedRootGroup section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		B577998F30CFDF2400381B82 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			files = (
+			);
+		};
+		B577999E30CFDF2600381B82 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			files = (
+			);
+		};
+		B57799A830CFDF2600381B82 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			files = (
+			);
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		B577998930CFDF2400381B82 = {
+			isa = PBXGroup;
+			children = (
+				B577999430CFDF2400381B82 /* volley */,
+				B57799A430CFDF2600381B82 /* volleyTests */,
+				B57799AE30CFDF2600381B82 /* volleyUITests */,
+				B577999330CFDF2400381B82 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		B577999330CFDF2400381B82 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				B577999230CFDF2400381B82 /* volley.app */,
+				B57799A130CFDF2600381B82 /* volleyTests.xctest */,
+				B57799AB30CFDF2600381B82 /* volleyUITests.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		B577999130CFDF2400381B82 /* volley */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = B57799B330CFDF2600381B82 /* Build configuration list for PBXNativeTarget "volley" */;
+			buildPhases = (
+				B577998E30CFDF2400381B82 /* Sources */,
+				B577998F30CFDF2400381B82 /* Frameworks */,
+				B577999030CFDF2400381B82 /* Resources */,
+			);
+			buildRules = (
+			);
+			fileSystemSynchronizedGroups = (
+				B577999430CFDF2400381B82 /* volley */,
+			);
+			name = volley;
+			productName = volley;
+			productReference = B577999230CFDF2400381B82 /* volley.app */;
+			productType = "com.apple.product-type.application";
+		};
+		B57799A030CFDF2600381B82 /* volleyTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = B57799B630CFDF2600381B82 /* Build configuration list for PBXNativeTarget "volleyTests" */;
+			buildPhases = (
+				B577999D30CFDF2600381B82 /* Sources */,
+				B577999E30CFDF2600381B82 /* Frameworks */,
+				B577999F30CFDF2600381B82 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				B57799A330CFDF2600381B82 /* PBXTargetDependency */,
+			);
+			fileSystemSynchronizedGroups = (
+				B57799A430CFDF2600381B82 /* volleyTests */,
+			);
+			name = volleyTests;
+			productName = volleyTests;
+			productReference = B57799A130CFDF2600381B82 /* volleyTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+		B57799AA30CFDF2600381B82 /* volleyUITests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = B57799B930CFDF2600381B82 /* Build configuration list for PBXNativeTarget "volleyUITests" */;
+			buildPhases = (
+				B57799A730CFDF2600381B82 /* Sources */,
+				B57799A830CFDF2600381B82 /* Frameworks */,
+				B57799A930CFDF2600381B82 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				B57799AD30CFDF2600381B82 /* PBXTargetDependency */,
+			);
+			fileSystemSynchronizedGroups = (
+				B57799AE30CFDF2600381B82 /* volleyUITests */,
+			);
+			name = volleyUITests;
+			productName = volleyUITests;
+			productReference = B57799AB30CFDF2600381B82 /* volleyUITests.xctest */;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		B577998A30CFDF2400381B82 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 2700;
+				LastUpgradeCheck = 2700;
+				TargetAttributes = {
+					B577999130CFDF2400381B82 = {
+						CreatedOnToolsVersion = 27.0;
+					};
+					B57799A030CFDF2600381B82 = {
+						CreatedOnToolsVersion = 27.0;
+						TestTargetID = B577999130CFDF2400381B82;
+					};
+					B57799AA30CFDF2600381B82 = {
+						CreatedOnToolsVersion = 27.0;
+						TestTargetID = B577999130CFDF2400381B82;
+					};
+				};
+			};
+			buildConfigurationList = B577998D30CFDF2400381B82 /* Build configuration list for PBXProject "volley" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = B577998930CFDF2400381B82;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = B577999330CFDF2400381B82 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				B577999130CFDF2400381B82 /* volley */,
+				B57799A030CFDF2600381B82 /* volleyTests */,
+				B57799AA30CFDF2600381B82 /* volleyUITests */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		B577999030CFDF2400381B82 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			files = (
+			);
+		};
+		B577999F30CFDF2600381B82 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			files = (
+			);
+		};
+		B57799A930CFDF2600381B82 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			files = (
+			);
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		B577998E30CFDF2400381B82 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			files = (
+			);
+		};
+		B577999D30CFDF2600381B82 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			files = (
+			);
+		};
+		B57799A730CFDF2600381B82 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			files = (
+			);
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		B57799A330CFDF2600381B82 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = B577999130CFDF2400381B82 /* volley */;
+			targetProxy = B57799A230CFDF2600381B82 /* PBXContainerItemProxy */;
+		};
+		B57799AD30CFDF2600381B82 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = B577999130CFDF2400381B82 /* volley */;
+			targetProxy = B57799AC30CFDF2600381B82 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		B57799B130CFDF2600381B82 /* Debug configuration for PBXProject "volley" */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = YES;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++20";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				DEVELOPMENT_TEAM = C3L7U693JU;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"DEBUG=1",
+					"$(inherited)",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
+				MACOSX_DEPLOYMENT_TARGET = 27.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = macosx;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+			};
+			name = Debug;
+		};
+		B57799B230CFDF2600381B82 /* Release configuration for PBXProject "volley" */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = YES;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++20";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				DEVELOPMENT_TEAM = C3L7U693JU;
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
+				MACOSX_DEPLOYMENT_TARGET = 27.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				SDKROOT = macosx;
+				SWIFT_COMPILATION_MODE = wholemodule;
+			};
+			name = Release;
+		};
+		B57799B430CFDF2600381B82 /* Debug configuration for PBXNativeTarget "volley" */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_STYLE = Automatic;
+				COMBINE_HIDPI_IMAGES = YES;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = C3L7U693JU;
+				ENABLE_APP_SANDBOX = YES;
+				ENABLE_HARDENED_RUNTIME = YES;
+				ENABLE_PREVIEWS = YES;
+				ENABLE_USER_SELECTED_FILES = readonly;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_NSHumanReadableCopyright = "";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = cn.netkiller.volley;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				REGISTER_APP_GROUPS = YES;
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		B57799B530CFDF2600381B82 /* Release configuration for PBXNativeTarget "volley" */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_STYLE = Automatic;
+				COMBINE_HIDPI_IMAGES = YES;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = C3L7U693JU;
+				ENABLE_APP_SANDBOX = YES;
+				ENABLE_HARDENED_RUNTIME = YES;
+				ENABLE_PREVIEWS = YES;
+				ENABLE_USER_SELECTED_FILES = readonly;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_NSHumanReadableCopyright = "";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = cn.netkiller.volley;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				REGISTER_APP_GROUPS = YES;
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		B57799B730CFDF2600381B82 /* Debug configuration for PBXNativeTarget "volleyTests" */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = C3L7U693JU;
+				GENERATE_INFOPLIST_FILE = YES;
+				MACOSX_DEPLOYMENT_TARGET = 27.0;
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = cn.netkiller.volleyTests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				STRING_CATALOG_GENERATE_SYMBOLS = NO;
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
+				SWIFT_VERSION = 5.0;
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/volley.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/volley";
+			};
+			name = Debug;
+		};
+		B57799B830CFDF2600381B82 /* Release configuration for PBXNativeTarget "volleyTests" */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = C3L7U693JU;
+				GENERATE_INFOPLIST_FILE = YES;
+				MACOSX_DEPLOYMENT_TARGET = 27.0;
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = cn.netkiller.volleyTests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				STRING_CATALOG_GENERATE_SYMBOLS = NO;
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
+				SWIFT_VERSION = 5.0;
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/volley.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/volley";
+			};
+			name = Release;
+		};
+		B57799BA30CFDF2600381B82 /* Debug configuration for PBXNativeTarget "volleyUITests" */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = C3L7U693JU;
+				GENERATE_INFOPLIST_FILE = YES;
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = cn.netkiller.volleyUITests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				STRING_CATALOG_GENERATE_SYMBOLS = NO;
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
+				SWIFT_VERSION = 5.0;
+				TEST_TARGET_NAME = volley;
+			};
+			name = Debug;
+		};
+		B57799BB30CFDF2600381B82 /* Release configuration for PBXNativeTarget "volleyUITests" */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = C3L7U693JU;
+				GENERATE_INFOPLIST_FILE = YES;
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = cn.netkiller.volleyUITests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				STRING_CATALOG_GENERATE_SYMBOLS = NO;
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
+				SWIFT_VERSION = 5.0;
+				TEST_TARGET_NAME = volley;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		B577998D30CFDF2400381B82 /* Build configuration list for PBXProject "volley" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				B57799B130CFDF2600381B82 /* Debug configuration for PBXProject "volley" */,
+				B57799B230CFDF2600381B82 /* Release configuration for PBXProject "volley" */,
+			);
+			defaultConfigurationName = Release;
+		};
+		B57799B330CFDF2600381B82 /* Build configuration list for PBXNativeTarget "volley" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				B57799B430CFDF2600381B82 /* Debug configuration for PBXNativeTarget "volley" */,
+				B57799B530CFDF2600381B82 /* Release configuration for PBXNativeTarget "volley" */,
+			);
+			defaultConfigurationName = Release;
+		};
+		B57799B630CFDF2600381B82 /* Build configuration list for PBXNativeTarget "volleyTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				B57799B730CFDF2600381B82 /* Debug configuration for PBXNativeTarget "volleyTests" */,
+				B57799B830CFDF2600381B82 /* Release configuration for PBXNativeTarget "volleyTests" */,
+			);
+			defaultConfigurationName = Release;
+		};
+		B57799B930CFDF2600381B82 /* Build configuration list for PBXNativeTarget "volleyUITests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				B57799BA30CFDF2600381B82 /* Debug configuration for PBXNativeTarget "volleyUITests" */,
+				B57799BB30CFDF2600381B82 /* Release configuration for PBXNativeTarget "volleyUITests" */,
+			);
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = B577998A30CFDF2400381B82 /* Project object */;
+	validationLevel = 1;
+}
