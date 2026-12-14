@@ -20,86 +20,86 @@ struct volleyTests {
         return CandidateEngine(database: db)
     }
 
-    @Test func testMicrosoftShuangpinSingleSyllables() {
+    @Test func testMicrosoftSchemeSingleSyllables() {
         // Common initials & finals
-        #expect(MicrosoftShuangpin.decodePair("n", "i") == ["ni"])
-        #expect(MicrosoftShuangpin.decodePair("h", "k") == ["hao"])
-        #expect(MicrosoftShuangpin.decodePair("v", "s") == ["zhong"])
-        #expect(MicrosoftShuangpin.decodePair("g", "o") == ["guo"])
-        #expect(MicrosoftShuangpin.decodePair("u", "d") == ["shuang"])
-        #expect(MicrosoftShuangpin.decodePair("p", "n") == ["pin"])
-        #expect(MicrosoftShuangpin.decodePair("w", "z") == ["wei"])
-        #expect(MicrosoftShuangpin.decodePair("r", "r") == ["ruan"])
-        #expect(MicrosoftShuangpin.decodePair("u", "u") == ["shu"])
-        #expect(MicrosoftShuangpin.decodePair("i", "i") == ["chi"])
-        #expect(MicrosoftShuangpin.decodePair("v", "i") == ["zhi"])
-        #expect(MicrosoftShuangpin.decodePair("x", "t") == ["xue"])
-        #expect(MicrosoftShuangpin.decodePair("y", "t") == ["yue"])
-        #expect(MicrosoftShuangpin.decodePair("k", "y") == ["kuai"])
-        #expect(MicrosoftShuangpin.decodePair("d", "m") == ["dian"])
-        #expect(MicrosoftShuangpin.decodePair("x", "x") == ["xie"])
-        #expect(MicrosoftShuangpin.decodePair("x", "c") == ["xiao"])
-        #expect(MicrosoftShuangpin.decodePair("q", "q") == ["qiu"])
-        #expect(MicrosoftShuangpin.decodePair("j", "w") == ["jia"])
-        #expect(MicrosoftShuangpin.decodePair("h", "w") == ["hua"])
-        #expect(MicrosoftShuangpin.decodePair("d", "v") == ["dui"])
-        #expect(MicrosoftShuangpin.decodePair("p", "g") == ["peng"])
-        #expect(MicrosoftShuangpin.decodePair("y", "b") == ["you"])
-        #expect(MicrosoftShuangpin.decodePair("i", "p") == ["chun"])
-        #expect(MicrosoftShuangpin.decodePair("x", "s") == ["xiong"])
+        #expect(Shuangpin.decodePair("n", "i") == ["ni"])
+        #expect(Shuangpin.decodePair("h", "k") == ["hao"])
+        #expect(Shuangpin.decodePair("v", "s") == ["zhong"])
+        #expect(Shuangpin.decodePair("g", "o") == ["guo"])
+        #expect(Shuangpin.decodePair("u", "d") == ["shuang"])
+        #expect(Shuangpin.decodePair("p", "n") == ["pin"])
+        #expect(Shuangpin.decodePair("w", "z") == ["wei"])
+        #expect(Shuangpin.decodePair("r", "r") == ["ruan"])
+        #expect(Shuangpin.decodePair("u", "u") == ["shu"])
+        #expect(Shuangpin.decodePair("i", "i") == ["chi"])
+        #expect(Shuangpin.decodePair("v", "i") == ["zhi"])
+        #expect(Shuangpin.decodePair("x", "t") == ["xue"])
+        #expect(Shuangpin.decodePair("y", "t") == ["yue"])
+        #expect(Shuangpin.decodePair("k", "y") == ["kuai"])
+        #expect(Shuangpin.decodePair("d", "m") == ["dian"])
+        #expect(Shuangpin.decodePair("x", "x") == ["xie"])
+        #expect(Shuangpin.decodePair("x", "c") == ["xiao"])
+        #expect(Shuangpin.decodePair("q", "q") == ["qiu"])
+        #expect(Shuangpin.decodePair("j", "w") == ["jia"])
+        #expect(Shuangpin.decodePair("h", "w") == ["hua"])
+        #expect(Shuangpin.decodePair("d", "v") == ["dui"])
+        #expect(Shuangpin.decodePair("p", "g") == ["peng"])
+        #expect(Shuangpin.decodePair("y", "b") == ["you"])
+        #expect(Shuangpin.decodePair("i", "p") == ["chun"])
+        #expect(Shuangpin.decodePair("x", "s") == ["xiong"])
 
         // Microsoft Shuangpin hallmark: `;` -> `ing`
-        #expect(MicrosoftShuangpin.decodePair("j", ";") == ["jing"])
-        #expect(MicrosoftShuangpin.decodePair("p", ";") == ["ping"])
-        #expect(MicrosoftShuangpin.decodePair("y", ";") == ["ying"])
-        #expect(MicrosoftShuangpin.decodePair("b", ";") == ["bing"])
+        #expect(Shuangpin.decodePair("j", ";") == ["jing"])
+        #expect(Shuangpin.decodePair("p", ";") == ["ping"])
+        #expect(Shuangpin.decodePair("y", ";") == ["ying"])
+        #expect(Shuangpin.decodePair("b", ";") == ["bing"])
 
         // Zero-initial `o` rules
-        #expect(MicrosoftShuangpin.decodePair("o", "a") == ["a"])
-        #expect(MicrosoftShuangpin.decodePair("o", "o") == ["o"])
-        #expect(MicrosoftShuangpin.decodePair("o", "e") == ["e"])
-        #expect(MicrosoftShuangpin.decodePair("o", "l") == ["ai"])
-        #expect(MicrosoftShuangpin.decodePair("o", "z") == ["ei"])
-        #expect(MicrosoftShuangpin.decodePair("o", "k") == ["ao"])
-        #expect(MicrosoftShuangpin.decodePair("o", "b") == ["ou"])
-        #expect(MicrosoftShuangpin.decodePair("o", "j") == ["an"])
-        #expect(MicrosoftShuangpin.decodePair("o", "f") == ["en"])
-        #expect(MicrosoftShuangpin.decodePair("o", "h") == ["ang"])
-        #expect(MicrosoftShuangpin.decodePair("o", "g") == ["eng"])
-        #expect(MicrosoftShuangpin.decodePair("o", "r") == ["er"])
+        #expect(Shuangpin.decodePair("o", "a") == ["a"])
+        #expect(Shuangpin.decodePair("o", "o") == ["o"])
+        #expect(Shuangpin.decodePair("o", "e") == ["e"])
+        #expect(Shuangpin.decodePair("o", "l") == ["ai"])
+        #expect(Shuangpin.decodePair("o", "z") == ["ei"])
+        #expect(Shuangpin.decodePair("o", "k") == ["ao"])
+        #expect(Shuangpin.decodePair("o", "b") == ["ou"])
+        #expect(Shuangpin.decodePair("o", "j") == ["an"])
+        #expect(Shuangpin.decodePair("o", "f") == ["en"])
+        #expect(Shuangpin.decodePair("o", "h") == ["ang"])
+        #expect(Shuangpin.decodePair("o", "g") == ["eng"])
+        #expect(Shuangpin.decodePair("o", "r") == ["er"])
 
         // ü / üe compatibility and luo > lo ordering
-        #expect(MicrosoftShuangpin.decodePair("n", "v").first == "nv")
-        #expect(MicrosoftShuangpin.decodePair("l", "v").first == "lv")
-        #expect(MicrosoftShuangpin.decodePair("n", "y") == ["nv"])
-        #expect(MicrosoftShuangpin.decodePair("l", "y") == ["lv"])
-        #expect(MicrosoftShuangpin.decodePair("n", "t") == ["nve"])
-        #expect(MicrosoftShuangpin.decodePair("l", "t") == ["lve"])
-        #expect(MicrosoftShuangpin.decodePair("l", "o") == ["luo", "lo"])
+        #expect(Shuangpin.decodePair("n", "v").first == "nv")
+        #expect(Shuangpin.decodePair("l", "v").first == "lv")
+        #expect(Shuangpin.decodePair("n", "y") == ["nv"])
+        #expect(Shuangpin.decodePair("l", "y") == ["lv"])
+        #expect(Shuangpin.decodePair("n", "t") == ["nve"])
+        #expect(Shuangpin.decodePair("l", "t") == ["lve"])
+        #expect(Shuangpin.decodePair("l", "o") == ["luo", "lo"])
     }
 
     @Test func testContextualSemicolonDetection() {
-        #expect(!MicrosoftShuangpin.canAcceptSemicolonAsFinal(currentRawInput: ""))
-        #expect(!MicrosoftShuangpin.canAcceptSemicolonAsFinal(currentRawInput: "ni"))
-        #expect(MicrosoftShuangpin.canAcceptSemicolonAsFinal(currentRawInput: "j"))
-        #expect(MicrosoftShuangpin.canAcceptSemicolonAsFinal(currentRawInput: "bzj"))
-        #expect(MicrosoftShuangpin.canAcceptSemicolonAsFinal(currentRawInput: "y"))
-        #expect(!MicrosoftShuangpin.canAcceptSemicolonAsFinal(currentRawInput: "g"))
-        #expect(!MicrosoftShuangpin.canAcceptSemicolonAsFinal(currentRawInput: "h"))
-        #expect(!MicrosoftShuangpin.canAcceptSemicolonAsFinal(currentRawInput: "bzj;"))
+        #expect(!Shuangpin.canAcceptSemicolonAsFinal(currentRawInput: ""))
+        #expect(!Shuangpin.canAcceptSemicolonAsFinal(currentRawInput: "ni"))
+        #expect(Shuangpin.canAcceptSemicolonAsFinal(currentRawInput: "j"))
+        #expect(Shuangpin.canAcceptSemicolonAsFinal(currentRawInput: "bzj"))
+        #expect(Shuangpin.canAcceptSemicolonAsFinal(currentRawInput: "y"))
+        #expect(!Shuangpin.canAcceptSemicolonAsFinal(currentRawInput: "g"))
+        #expect(!Shuangpin.canAcceptSemicolonAsFinal(currentRawInput: "h"))
+        #expect(!Shuangpin.canAcceptSemicolonAsFinal(currentRawInput: "bzj;"))
     }
 
     @Test func testMultiSyllableParsing() {
-        let parsed = MicrosoftShuangpin.parse("wzrrudpn")
+        let parsed = Shuangpin.parse("wzrrudpn")
         #expect(parsed.preeditText == "wei ruan shuang pin")
         #expect(parsed.allCompleteSyllablesValid)
         #expect(parsed.trailingPartialInitial == nil)
 
-        let partial = MicrosoftShuangpin.parse("bzj")
+        let partial = Shuangpin.parse("bzj")
         #expect(partial.preeditText == "bei j")
         #expect(partial.trailingPartialInitial == "j")
 
-        let withIng = MicrosoftShuangpin.parse("bzj;")
+        let withIng = Shuangpin.parse("bzj;")
         #expect(withIng.preeditText == "bei jing")
     }
 
@@ -195,6 +195,107 @@ struct volleyTests {
         #expect(userDB.totalEntryCount() == 0)
         for ch in "nihk" { session.appendKey(ch) }
         #expect(session.candidates.first?.text == "你好")
+        session.clear()
+    }
+
+    @Test func testAllShuangpinSchemes() throws {
+        let engine = try loadCandidateEngine()
+
+        // 微软拼音: 北京 = bzj;, 安全 = ojqr
+        #expect(engine.candidates(forRawInput: "bzj;", scheme: .microsoft).candidates.first?.text == "北京")
+        #expect(engine.candidates(forRawInput: "ojqr", scheme: .microsoft).candidates.first?.text == "安全")
+
+        // 小鹤双拼: 你好 = nihc, 北京 = bwjk, 小河/小鹤 = xnhe, 安全 = anqr, 昂 = ah
+        #expect(engine.candidates(forRawInput: "nihc", scheme: .xiaohe).candidates.first?.text == "你好")
+        #expect(engine.candidates(forRawInput: "bwjk", scheme: .xiaohe).candidates.first?.text == "北京")
+        #expect(engine.candidates(forRawInput: "xnhe", scheme: .xiaohe).candidates.map(\.text).contains("小鹤"))
+        #expect(engine.candidates(forRawInput: "anqr", scheme: .xiaohe).candidates.first?.text == "安全")
+        #expect(Shuangpin.decodePair("a", "h", scheme: .xiaohe) == ["ang"])
+        #expect(!Shuangpin.canAcceptSemicolonAsFinal(currentRawInput: "j", scheme: .xiaohe))
+
+        // 自然码: 北京 = bzjy, 支持直拼 an 与 o 引导 oj
+        #expect(engine.candidates(forRawInput: "bzjy", scheme: .ziranma).candidates.first?.text == "北京")
+        #expect(engine.candidates(forRawInput: "anqr", scheme: .ziranma).candidates.first?.text == "安全")
+        #expect(engine.candidates(forRawInput: "ojqr", scheme: .ziranma).candidates.first?.text == "安全")
+
+        // 搜狗双拼: 北京 = bzj;, 略 = lt
+        #expect(engine.candidates(forRawInput: "bzj;", scheme: .sogou).candidates.first?.text == "北京")
+        #expect(engine.candidates(forRawInput: "lt", scheme: .sogou).candidates.first?.text == "略")
+
+        // 智能ABC: 中国 = asgo, 双拼 = vtpc, 北京 = bqjy
+        #expect(engine.candidates(forRawInput: "asgo", scheme: .abc).candidates.first?.text == "中国")
+        #expect(engine.candidates(forRawInput: "vtpc", scheme: .abc).candidates.first?.text == "双拼")
+        #expect(engine.candidates(forRawInput: "bqjy", scheme: .abc).candidates.first?.text == "北京")
+
+        // 紫光双拼: 中国 = uhgo, 北京 = bkj;, 紫光 = zigg
+        #expect(engine.candidates(forRawInput: "uhgo", scheme: .ziguang).candidates.first?.text == "中国")
+        #expect(engine.candidates(forRawInput: "bkj;", scheme: .ziguang).candidates.first?.text == "北京")
+        #expect(engine.candidates(forRawInput: "zigg", scheme: .ziguang).candidates.first?.text == "紫光")
+
+        // 拼音加加: 中国 = vygo, 北京 = bwjq, 加加 = jbjb
+        #expect(engine.candidates(forRawInput: "vygo", scheme: .pinyinjj).candidates.first?.text == "中国")
+        #expect(engine.candidates(forRawInput: "bwjq", scheme: .pinyinjj).candidates.first?.text == "北京")
+        #expect(Shuangpin.decodePair("a", "g", scheme: .pinyinjj) == ["ang"])
+
+        // 国标双拼: 中国 = vsgo, 北京 = bbjj, 安全 = afqw (零声母用 A)
+        #expect(engine.candidates(forRawInput: "vsgo", scheme: .gb).candidates.first?.text == "中国")
+        #expect(engine.candidates(forRawInput: "bbjj", scheme: .gb).candidates.first?.text == "北京")
+        #expect(engine.candidates(forRawInput: "afqw", scheme: .gb).candidates.first?.text == "安全")
+
+        // Every scheme builds 3 valid keyboard rows & non-empty notes
+        for scheme in ShuangpinScheme.allCases {
+            #expect(scheme.keyboardRows.count == 3)
+            #expect(!scheme.notes.isEmpty)
+        }
+    }
+
+    @Test func testChordedShuangpinAndAutoReorder() throws {
+        let engine = try loadCandidateEngine()
+        let session = InputSession(engine: engine, scheme: .microsoft, pageSize: 5)
+
+        // 1. Unambiguous reversed chords (final hits before initial):
+        //    (e, d) -> de (的), (;, j) -> jing, (o, w) -> wo (我), (a, o) -> a (啊)
+        #expect(Shuangpin.decodeChord("e", "d", scheme: .microsoft) == ["de"])
+        #expect(Shuangpin.decodeChord(";", "j", scheme: .microsoft) == ["jing"])
+        #expect(Shuangpin.decodeChord("o", "w", scheme: .microsoft) == ["wo"])
+        #expect(Shuangpin.decodeChord("a", "o", scheme: .microsoft) == ["a"])
+
+        // 2. Ambiguous single-syllable simultaneous chord: (s, v) -> zhong (中) beats sui
+        session.appendChord("s", "v", prioritizeByFrequency: true)
+        #expect(session.candidates.first?.text == "中")
+        #expect(session.preeditText == "zhong")
+
+        // Backspace removes the entire 2-key chord in one press
+        session.deleteBackward()
+        #expect(!session.isComposing)
+
+        // 3. Multi-syllable reversed chords: {s, v} + {g, o} -> 中国 (zhong guo)
+        session.appendChord("s", "v", prioritizeByFrequency: true)
+        session.appendChord("g", "o", prioritizeByFrequency: true)
+        #expect(session.candidates.first?.text == "中国")
+        #expect(session.preeditText == "zhong guo")
+        session.clear()
+
+        // 4. Both chords reversed: {z, b} + {;, j} -> 北京 (bei jing)
+        session.appendChord("z", "b", prioritizeByFrequency: true)
+        session.appendChord(";", "j", prioritizeByFrequency: true)
+        #expect(session.candidates.first?.text == "北京")
+        #expect(session.preeditText == "bei jing")
+        session.clear()
+
+        // 5. 3-syllable Viterbi chorded sentence with ALL chords reversed: {o, w} + {i, x} + {r, h} -> 我喜欢
+        session.appendChord("o", "w", prioritizeByFrequency: true)
+        session.appendChord("i", "x", prioritizeByFrequency: true)
+        session.appendChord("r", "h", prioritizeByFrequency: true)
+        #expect(session.candidates.first?.text == "我喜欢")
+        #expect(session.preeditText == "wo xi huan")
+        session.clear()
+
+        // 6. Works with Xiaohe scheme too: {w, b} + {k, j} -> 北京
+        session.scheme = .xiaohe
+        session.appendChord("w", "b", prioritizeByFrequency: true)
+        session.appendChord("k", "j", prioritizeByFrequency: true)
+        #expect(session.candidates.first?.text == "北京")
         session.clear()
     }
 }
