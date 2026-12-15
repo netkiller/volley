@@ -5,8 +5,306 @@
 //  Observable persistent settings backed by UserDefaults.
 //
 
+import AppKit
+import Carbon.HIToolbox
 import Combine
 import Foundation
+
+enum KeyboardInputRole: String, Codable, CaseIterable, Identifiable {
+    case english
+    case chinese
+    case macro
+
+    var id: String { rawValue }
+
+    var displayTitle: String {
+        switch self {
+        case .english:
+            return "英文输入"
+        case .chinese:
+            return "中文输入"
+        case .macro:
+            return "宏定义输入"
+        }
+    }
+}
+
+enum MacroActionType: String, Codable, CaseIterable, Identifiable {
+    case insertText
+    case functionKey
+    case runScript
+
+    var id: String { rawValue }
+
+    var displayTitle: String {
+        switch self {
+        case .insertText:
+            return "输入文本"
+        case .functionKey:
+            return "功能键"
+        case .runScript:
+            return "运行脚本"
+        }
+    }
+
+    var sfSymbolName: String {
+        switch self {
+        case .insertText:
+            return "text.cursor"
+        case .functionKey:
+            return "command.square"
+        case .runScript:
+            return "terminal"
+        }
+    }
+}
+
+enum MacroFunctionKey: String, Codable, CaseIterable, Identifiable {
+    // Common editing shortcuts
+    case copy
+    case paste
+    case cut
+    case undo
+    case redo
+    case selectAll
+    case save
+    case find
+    case screenshotClipboard
+
+    // Media & system controls
+    case volumeUp
+    case volumeDown
+    case mute
+    case playPause
+    case nextTrack
+    case previousTrack
+    case brightnessUp
+    case brightnessDown
+
+    // Window & system shortcuts
+    case lockScreen
+    case switchApp
+    case closeWindow
+    case newTab
+    case reloadPage
+
+    // Standard keys & F-keys
+    case enter
+    case escape
+    case backspace
+    case tab
+    case space
+    case f1
+    case f2
+    case f3
+    case f4
+    case f5
+    case f6
+    case f7
+    case f8
+    case f9
+    case f10
+    case f11
+    case f12
+
+    var id: String { rawValue }
+
+    var displayTitle: String {
+        switch self {
+        case .copy: return "复制 (⌘C)"
+        case .paste: return "粘贴 (⌘V)"
+        case .cut: return "剪切 (⌘X)"
+        case .undo: return "撤销 (⌘Z)"
+        case .redo: return "重做 (⇧⌘Z)"
+        case .selectAll: return "全选 (⌘A)"
+        case .save: return "保存 (⌘S)"
+        case .find: return "查找 (⌘F)"
+        case .screenshotClipboard: return "区域截图到剪贴板 (⌃⇧⌘4)"
+
+        case .volumeUp: return "音量增大"
+        case .volumeDown: return "音量减小"
+        case .mute: return "静音切换"
+        case .playPause: return "播放 / 暂停"
+        case .nextTrack: return "下一曲"
+        case .previousTrack: return "上一曲"
+        case .brightnessUp: return "屏幕亮度增加"
+        case .brightnessDown: return "屏幕亮度降低"
+
+        case .lockScreen: return "锁定屏幕 (⌃⌘Q)"
+        case .switchApp: return "切换应用 (⌘Tab)"
+        case .closeWindow: return "关闭标签/窗口 (⌘W)"
+        case .newTab: return "新建标签页 (⌘T)"
+        case .reloadPage: return "刷新页面 (⌘R)"
+
+        case .enter: return "回车 (↩)"
+        case .escape: return "退出 (⎋)"
+        case .backspace: return "退格 (⌫)"
+        case .tab: return "制表符 (⇥)"
+        case .space: return "空格 (Space)"
+        case .f1: return "F1"
+        case .f2: return "F2"
+        case .f3: return "F3"
+        case .f4: return "F4"
+        case .f5: return "F5"
+        case .f6: return "F6"
+        case .f7: return "F7"
+        case .f8: return "F8"
+        case .f9: return "F9"
+        case .f10: return "F10"
+        case .f11: return "F11"
+        case .f12: return "F12"
+        }
+    }
+
+    enum SynthesisAction {
+        case virtualKey(keyCode: CGKeyCode, flags: CGEventFlags)
+        case systemMediaKey(nxKeyType: Int32)
+    }
+
+    var synthesisAction: SynthesisAction {
+        switch self {
+        case .copy: return .virtualKey(keyCode: CGKeyCode(kVK_ANSI_C), flags: .maskCommand)
+        case .paste: return .virtualKey(keyCode: CGKeyCode(kVK_ANSI_V), flags: .maskCommand)
+        case .cut: return .virtualKey(keyCode: CGKeyCode(kVK_ANSI_X), flags: .maskCommand)
+        case .undo: return .virtualKey(keyCode: CGKeyCode(kVK_ANSI_Z), flags: .maskCommand)
+        case .redo: return .virtualKey(keyCode: CGKeyCode(kVK_ANSI_Z), flags: [.maskCommand, .maskShift])
+        case .selectAll: return .virtualKey(keyCode: CGKeyCode(kVK_ANSI_A), flags: .maskCommand)
+        case .save: return .virtualKey(keyCode: CGKeyCode(kVK_ANSI_S), flags: .maskCommand)
+        case .find: return .virtualKey(keyCode: CGKeyCode(kVK_ANSI_F), flags: .maskCommand)
+        case .screenshotClipboard: return .virtualKey(keyCode: CGKeyCode(kVK_ANSI_4), flags: [.maskControl, .maskShift, .maskCommand])
+
+        case .volumeUp: return .systemMediaKey(nxKeyType: 0)        // NX_KEYTYPE_SOUND_UP
+        case .volumeDown: return .systemMediaKey(nxKeyType: 1)      // NX_KEYTYPE_SOUND_DOWN
+        case .mute: return .systemMediaKey(nxKeyType: 7)            // NX_KEYTYPE_MUTE
+        case .playPause: return .systemMediaKey(nxKeyType: 16)      // NX_KEYTYPE_PLAY
+        case .nextTrack: return .systemMediaKey(nxKeyType: 17)      // NX_KEYTYPE_NEXT
+        case .previousTrack: return .systemMediaKey(nxKeyType: 18)  // NX_KEYTYPE_PREVIOUS
+        case .brightnessUp: return .systemMediaKey(nxKeyType: 2)    // NX_KEYTYPE_BRIGHTNESS_UP
+        case .brightnessDown: return .systemMediaKey(nxKeyType: 3)  // NX_KEYTYPE_BRIGHTNESS_DOWN
+
+        case .lockScreen: return .virtualKey(keyCode: CGKeyCode(kVK_ANSI_Q), flags: [.maskControl, .maskCommand])
+        case .switchApp: return .virtualKey(keyCode: CGKeyCode(kVK_Tab), flags: .maskCommand)
+        case .closeWindow: return .virtualKey(keyCode: CGKeyCode(kVK_ANSI_W), flags: .maskCommand)
+        case .newTab: return .virtualKey(keyCode: CGKeyCode(kVK_ANSI_T), flags: .maskCommand)
+        case .reloadPage: return .virtualKey(keyCode: CGKeyCode(kVK_ANSI_R), flags: .maskCommand)
+
+        case .enter: return .virtualKey(keyCode: CGKeyCode(kVK_Return), flags: [])
+        case .escape: return .virtualKey(keyCode: CGKeyCode(kVK_Escape), flags: [])
+        case .backspace: return .virtualKey(keyCode: CGKeyCode(kVK_Delete), flags: [])
+        case .tab: return .virtualKey(keyCode: CGKeyCode(kVK_Tab), flags: [])
+        case .space: return .virtualKey(keyCode: CGKeyCode(kVK_Space), flags: [])
+        case .f1: return .virtualKey(keyCode: CGKeyCode(kVK_F1), flags: [])
+        case .f2: return .virtualKey(keyCode: CGKeyCode(kVK_F2), flags: [])
+        case .f3: return .virtualKey(keyCode: CGKeyCode(kVK_F3), flags: [])
+        case .f4: return .virtualKey(keyCode: CGKeyCode(kVK_F4), flags: [])
+        case .f5: return .virtualKey(keyCode: CGKeyCode(kVK_F5), flags: [])
+        case .f6: return .virtualKey(keyCode: CGKeyCode(kVK_F6), flags: [])
+        case .f7: return .virtualKey(keyCode: CGKeyCode(kVK_F7), flags: [])
+        case .f8: return .virtualKey(keyCode: CGKeyCode(kVK_F8), flags: [])
+        case .f9: return .virtualKey(keyCode: CGKeyCode(kVK_F9), flags: [])
+        case .f10: return .virtualKey(keyCode: CGKeyCode(kVK_F10), flags: [])
+        case .f11: return .virtualKey(keyCode: CGKeyCode(kVK_F11), flags: [])
+        case .f12: return .virtualKey(keyCode: CGKeyCode(kVK_F12), flags: [])
+        }
+    }
+}
+
+struct KeyboardMacro: Codable, Identifiable, Equatable {
+    var id: UUID
+    var keyCode: UInt16
+    var hidUsage: UInt32
+    var modifierRawValue: UInt
+    var keyDisplayName: String
+    var actionType: MacroActionType
+    var outputText: String
+    var functionKeyID: String
+    var scriptCommand: String
+
+    init(
+        id: UUID = UUID(),
+        keyCode: UInt16,
+        hidUsage: UInt32 = 0,
+        modifierRawValue: UInt = 0,
+        keyDisplayName: String,
+        actionType: MacroActionType = .insertText,
+        outputText: String = "",
+        functionKeyID: String = MacroFunctionKey.copy.rawValue,
+        scriptCommand: String = ""
+    ) {
+        self.id = id
+        self.keyCode = keyCode
+        self.hidUsage = hidUsage
+        self.modifierRawValue = modifierRawValue
+        self.keyDisplayName = keyDisplayName
+        self.actionType = actionType
+        self.outputText = outputText
+        self.functionKeyID = functionKeyID
+        self.scriptCommand = scriptCommand
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, keyCode, hidUsage, modifierRawValue, keyDisplayName
+        case actionType, outputText, functionKeyID, scriptCommand
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        self.keyCode = try container.decode(UInt16.self, forKey: .keyCode)
+        self.hidUsage = try container.decodeIfPresent(UInt32.self, forKey: .hidUsage) ?? 0
+        self.modifierRawValue = try container.decodeIfPresent(UInt.self, forKey: .modifierRawValue) ?? 0
+        self.keyDisplayName = try container.decodeIfPresent(String.self, forKey: .keyDisplayName)
+            ?? HIDKeyMapping.formatShortcut(keyCode: self.keyCode, modifiers: NSEvent.ModifierFlags(rawValue: self.modifierRawValue))
+        self.actionType = try container.decodeIfPresent(MacroActionType.self, forKey: .actionType) ?? .insertText
+        self.outputText = try container.decodeIfPresent(String.self, forKey: .outputText) ?? ""
+        self.functionKeyID = try container.decodeIfPresent(String.self, forKey: .functionKeyID) ?? MacroFunctionKey.copy.rawValue
+        self.scriptCommand = try container.decodeIfPresent(String.self, forKey: .scriptCommand) ?? ""
+    }
+
+    var resolvedFunctionKey: MacroFunctionKey? {
+        MacroFunctionKey(rawValue: functionKeyID)
+    }
+
+    var actionSummary: String {
+        switch actionType {
+        case .insertText:
+            return outputText
+        case .functionKey:
+            return resolvedFunctionKey?.displayTitle ?? functionKeyID
+        case .runScript:
+            return scriptCommand
+        }
+    }
+
+    var isStandaloneModifierTrigger: Bool {
+        modifierRawValue == 0 && HIDKeyMapping.isModifierKeyCode(keyCode)
+    }
+}
+
+struct KeyboardAssignmentProfile: Codable, Identifiable, Equatable {
+    var id: String
+    var lastKnownName: String
+    var vendorID: Int
+    var productID: Int
+    var role: KeyboardInputRole
+    var macros: [KeyboardMacro]
+
+    init(
+        id: String,
+        lastKnownName: String,
+        vendorID: Int = 0,
+        productID: Int = 0,
+        role: KeyboardInputRole = .chinese,
+        macros: [KeyboardMacro] = []
+    ) {
+        self.id = id
+        self.lastKnownName = lastKnownName
+        self.vendorID = vendorID
+        self.productID = productID
+        self.role = role
+        self.macros = macros
+    }
+}
 
 enum CapsLockBehavior: String, CaseIterable, Identifiable {
     /// Caps Lock ON switches Volley to lowercase English (Shift produces uppercase), Caps Lock OFF returns to Chinese.
@@ -66,6 +364,17 @@ final class VolleySettings: ObservableObject {
         static let switchToEnglishCommitBehavior = "volley.switchToEnglishCommitBehavior"
         static let pageSize = "volley.pageSize"
         static let showModeHUD = "volley.showModeHUD"
+        static let enableEnglishPrediction = "volley.enableEnglishPrediction"
+        static let autoDisableSystemCapsLockSwitch = "volley.autoDisableSystemCapsLockSwitch"
+        static let enableAICompletion = "volley.enableAICompletion"
+        static let selectedLLMModelID = "volley.selectedLLMModelID"
+        static let customLLMModelPath = "volley.customLLMModelPath"
+        static let llmDownloadMirror = "volley.llmDownloadMirror"
+        static let llmDebounceMs = "volley.llmDebounceMs"
+        static let llmMaxChars = "volley.llmMaxChars"
+        static let llmAcceptKey = "volley.llmAcceptKey"
+        static let llmIdleUnloadMinutes = "volley.llmIdleUnloadMinutes"
+        static let keyboardProfiles = "volley.keyboardProfiles"
     }
 
     private let defaults: UserDefaults
@@ -120,6 +429,72 @@ final class VolleySettings: ObservableObject {
 
     @Published var showModeHUD: Bool {
         didSet { defaults.set(showModeHUD, forKey: Keys.showModeHUD) }
+    }
+
+    @Published var enableEnglishPrediction: Bool {
+        didSet { defaults.set(enableEnglishPrediction, forKey: Keys.enableEnglishPrediction) }
+    }
+
+    @Published var autoDisableSystemCapsLockSwitch: Bool {
+        didSet { defaults.set(autoDisableSystemCapsLockSwitch, forKey: Keys.autoDisableSystemCapsLockSwitch) }
+    }
+
+    @Published var enableAICompletion: Bool {
+        didSet { defaults.set(enableAICompletion, forKey: Keys.enableAICompletion) }
+    }
+
+    @Published var selectedLLMModelID: String {
+        didSet { defaults.set(selectedLLMModelID, forKey: Keys.selectedLLMModelID) }
+    }
+
+    @Published var customLLMModelPath: String {
+        didSet { defaults.set(customLLMModelPath, forKey: Keys.customLLMModelPath) }
+    }
+
+    @Published var llmDownloadMirror: LLMDownloadMirror {
+        didSet { defaults.set(llmDownloadMirror.rawValue, forKey: Keys.llmDownloadMirror) }
+    }
+
+    @Published var llmDebounceMs: Int {
+        didSet { defaults.set(llmDebounceMs, forKey: Keys.llmDebounceMs) }
+    }
+
+    @Published var llmMaxChars: Int {
+        didSet { defaults.set(llmMaxChars, forKey: Keys.llmMaxChars) }
+    }
+
+    @Published var llmAcceptKey: LLMAcceptKey {
+        didSet { defaults.set(llmAcceptKey.rawValue, forKey: Keys.llmAcceptKey) }
+    }
+
+    @Published var llmIdleUnloadMinutes: Int {
+        didSet { defaults.set(llmIdleUnloadMinutes, forKey: Keys.llmIdleUnloadMinutes) }
+    }
+
+    @Published var keyboardProfiles: [String: KeyboardAssignmentProfile] {
+        didSet {
+            if let data = try? JSONEncoder().encode(keyboardProfiles) {
+                defaults.set(data, forKey: Keys.keyboardProfiles)
+            }
+        }
+    }
+
+    var activeLLMModelURL: URL? {
+        LLMModelCatalog.resolvedModelURL(
+            selectedModelID: selectedLLMModelID,
+            customModelPath: customLLMModelPath
+        )
+    }
+
+    var activeLLMModelDisplayName: String {
+        LLMModelCatalog.resolvedModelDisplayName(
+            selectedModelID: selectedLLMModelID,
+            customModelPath: customLLMModelPath
+        )
+    }
+
+    var activeLLMIsBaseModel: Bool {
+        LLMModelCatalog.preset(id: selectedLLMModelID)?.isBaseModel ?? false
     }
 
     init(defaults: UserDefaults = .standard) {
@@ -181,8 +556,8 @@ final class VolleySettings: ObservableObject {
         }
 
         if defaults.object(forKey: Keys.enableShiftToggle) == nil {
-            // Default OFF to match Apple's Caps Lock 中/英 switching behavior
-            self.enableShiftToggle = false
+            // Default ON so users can always toggle Volley's own Chinese/English mode reliably
+            self.enableShiftToggle = true
         } else {
             self.enableShiftToggle = defaults.bool(forKey: Keys.enableShiftToggle)
         }
@@ -201,6 +576,327 @@ final class VolleySettings: ObservableObject {
             self.showModeHUD = true
         } else {
             self.showModeHUD = defaults.bool(forKey: Keys.showModeHUD)
+        }
+
+        if defaults.object(forKey: Keys.enableEnglishPrediction) == nil {
+            self.enableEnglishPrediction = true
+        } else {
+            self.enableEnglishPrediction = defaults.bool(forKey: Keys.enableEnglishPrediction)
+        }
+
+        if defaults.object(forKey: Keys.autoDisableSystemCapsLockSwitch) == nil {
+            self.autoDisableSystemCapsLockSwitch = true
+        } else {
+            self.autoDisableSystemCapsLockSwitch = defaults.bool(forKey: Keys.autoDisableSystemCapsLockSwitch)
+        }
+
+        if defaults.object(forKey: Keys.enableAICompletion) == nil {
+            self.enableAICompletion = false
+        } else {
+            self.enableAICompletion = defaults.bool(forKey: Keys.enableAICompletion)
+        }
+
+        if let storedModelID = defaults.string(forKey: Keys.selectedLLMModelID), !storedModelID.isEmpty {
+            self.selectedLLMModelID = storedModelID
+        } else {
+            self.selectedLLMModelID = LLMModelCatalog.defaultPresetID
+        }
+
+        self.customLLMModelPath = defaults.string(forKey: Keys.customLLMModelPath) ?? ""
+
+        if let raw = defaults.string(forKey: Keys.llmDownloadMirror),
+           let parsed = LLMDownloadMirror(rawValue: raw) {
+            self.llmDownloadMirror = parsed
+        } else {
+            self.llmDownloadMirror = .modelScope
+        }
+
+        let storedDebounce = defaults.integer(forKey: Keys.llmDebounceMs)
+        self.llmDebounceMs = [150, 250, 400].contains(storedDebounce) ? storedDebounce : 250
+
+        let storedMaxChars = defaults.integer(forKey: Keys.llmMaxChars)
+        self.llmMaxChars = [8, 12, 20].contains(storedMaxChars) ? storedMaxChars : 12
+
+        if let raw = defaults.string(forKey: Keys.llmAcceptKey),
+           let parsed = LLMAcceptKey(rawValue: raw) {
+            self.llmAcceptKey = parsed
+        } else {
+            self.llmAcceptKey = .tab
+        }
+
+        if defaults.object(forKey: Keys.llmIdleUnloadMinutes) == nil {
+            self.llmIdleUnloadMinutes = 5
+        } else {
+            let storedIdle = defaults.integer(forKey: Keys.llmIdleUnloadMinutes)
+            self.llmIdleUnloadMinutes = [0, 3, 5, 15].contains(storedIdle) ? storedIdle : 5
+        }
+
+        if let data = defaults.data(forKey: Keys.keyboardProfiles),
+           let decoded = try? JSONDecoder().decode([String: KeyboardAssignmentProfile].self, from: data) {
+            self.keyboardProfiles = decoded
+        } else {
+            self.keyboardProfiles = [:]
+        }
+    }
+
+    // MARK: - Per-Keyboard Assignment & Macro Helpers
+
+    /// Resolves the saved profile for a physical keyboard, falling back to a unique (vendorID, productID)
+    /// match if the keyboard was moved to another USB port (changing its locationID).
+    func resolvedProfile(
+        forDeviceID deviceID: String,
+        vendorID: Int = 0,
+        productID: Int = 0,
+        connectedIDs: Set<String> = []
+    ) -> KeyboardAssignmentProfile? {
+        if let exact = keyboardProfiles[deviceID] {
+            return exact
+        }
+        guard vendorID != 0 || productID != 0 else {
+            return nil
+        }
+        let candidates = keyboardProfiles.values.filter { profile in
+            profile.vendorID == vendorID
+                && profile.productID == productID
+                && !connectedIDs.contains(profile.id)
+        }
+        return candidates.count == 1 ? candidates.first : nil
+    }
+
+    func keyboardRole(
+        forDeviceID deviceID: String,
+        vendorID: Int = 0,
+        productID: Int = 0,
+        connectedIDs: Set<String> = []
+    ) -> KeyboardInputRole {
+        resolvedProfile(
+            forDeviceID: deviceID,
+            vendorID: vendorID,
+            productID: productID,
+            connectedIDs: connectedIDs
+        )?.role ?? .chinese
+    }
+
+    func keyboardRole(for device: KeyboardDeviceInfo, connectedIDs: Set<String> = []) -> KeyboardInputRole {
+        keyboardRole(
+            forDeviceID: device.id,
+            vendorID: device.vendorID,
+            productID: device.productID,
+            connectedIDs: connectedIDs
+        )
+    }
+
+    func setKeyboardRole(_ role: KeyboardInputRole, for device: KeyboardDeviceInfo, connectedIDs: Set<String> = []) {
+        var profile: KeyboardAssignmentProfile
+        if let exact = keyboardProfiles[device.id] {
+            profile = exact
+        } else if let fallback = resolvedProfile(
+            forDeviceID: device.id,
+            vendorID: device.vendorID,
+            productID: device.productID,
+            connectedIDs: connectedIDs
+        ) {
+            keyboardProfiles.removeValue(forKey: fallback.id)
+            profile = fallback
+            profile.id = device.id
+        } else {
+            profile = KeyboardAssignmentProfile(
+                id: device.id,
+                lastKnownName: device.displayName,
+                vendorID: device.vendorID,
+                productID: device.productID,
+                role: role,
+                macros: []
+            )
+        }
+        profile.lastKnownName = device.displayName
+        profile.vendorID = device.vendorID
+        profile.productID = device.productID
+        profile.role = role
+        keyboardProfiles[device.id] = profile
+    }
+
+    func macros(
+        forDeviceID deviceID: String,
+        vendorID: Int = 0,
+        productID: Int = 0,
+        connectedIDs: Set<String> = []
+    ) -> [KeyboardMacro] {
+        resolvedProfile(
+            forDeviceID: deviceID,
+            vendorID: vendorID,
+            productID: productID,
+            connectedIDs: connectedIDs
+        )?.macros ?? []
+    }
+
+    func addOrUpdateMacro(_ macro: KeyboardMacro, for device: KeyboardDeviceInfo, connectedIDs: Set<String> = []) {
+        var profile: KeyboardAssignmentProfile
+        if let exact = keyboardProfiles[device.id] {
+            profile = exact
+        } else if let fallback = resolvedProfile(
+            forDeviceID: device.id,
+            vendorID: device.vendorID,
+            productID: device.productID,
+            connectedIDs: connectedIDs
+        ) {
+            keyboardProfiles.removeValue(forKey: fallback.id)
+            profile = fallback
+            profile.id = device.id
+        } else {
+            profile = KeyboardAssignmentProfile(
+                id: device.id,
+                lastKnownName: device.displayName,
+                vendorID: device.vendorID,
+                productID: device.productID,
+                role: .macro,
+                macros: []
+            )
+        }
+        profile.lastKnownName = device.displayName
+        profile.vendorID = device.vendorID
+        profile.productID = device.productID
+
+        if let existingIdx = profile.macros.firstIndex(where: {
+            $0.keyCode == macro.keyCode && $0.modifierRawValue == macro.modifierRawValue
+        }) {
+            profile.macros[existingIdx].hidUsage = macro.hidUsage
+            profile.macros[existingIdx].keyDisplayName = macro.keyDisplayName
+            profile.macros[existingIdx].actionType = macro.actionType
+            profile.macros[existingIdx].outputText = macro.outputText
+            profile.macros[existingIdx].functionKeyID = macro.functionKeyID
+            profile.macros[existingIdx].scriptCommand = macro.scriptCommand
+        } else {
+            profile.macros.append(macro)
+        }
+        keyboardProfiles[device.id] = profile
+    }
+
+    func deleteMacro(id macroID: UUID, for device: KeyboardDeviceInfo, connectedIDs: Set<String> = []) {
+        guard var profile = resolvedProfile(
+            forDeviceID: device.id,
+            vendorID: device.vendorID,
+            productID: device.productID,
+            connectedIDs: connectedIDs
+        ) else {
+            return
+        }
+        if profile.id != device.id {
+            keyboardProfiles.removeValue(forKey: profile.id)
+            profile.id = device.id
+        }
+        profile.macros.removeAll { $0.id == macroID }
+        keyboardProfiles[device.id] = profile
+    }
+
+    func deleteMacro(id macroID: UUID, forDeviceID deviceID: String) {
+        guard var profile = keyboardProfiles[deviceID] else { return }
+        profile.macros.removeAll { $0.id == macroID }
+        keyboardProfiles[deviceID] = profile
+    }
+
+    func removeKeyboardProfile(forDeviceID deviceID: String) {
+        keyboardProfiles.removeValue(forKey: deviceID)
+    }
+
+    func matchingMacro(
+        forDeviceID deviceID: String,
+        vendorID: Int = 0,
+        productID: Int = 0,
+        connectedIDs: Set<String> = [],
+        keyCode: UInt16,
+        hidUsage: UInt32?,
+        modifiers: NSEvent.ModifierFlags
+    ) -> KeyboardMacro? {
+        let profileMacros = macros(
+            forDeviceID: deviceID,
+            vendorID: vendorID,
+            productID: productID,
+            connectedIDs: connectedIDs
+        )
+        guard !profileMacros.isEmpty else { return nil }
+        let modRaw = HIDKeyMapping.normalizedModifierRawValue(modifiers)
+        return profileMacros.first { macro in
+            guard macro.modifierRawValue == modRaw else { return false }
+            if macro.keyCode == keyCode {
+                return true
+            }
+            if let hidUsage, hidUsage != 0, macro.hidUsage == hidUsage {
+                return true
+            }
+            return false
+        }
+    }
+
+    var hasAnySpecialKeyboardAssignment: Bool {
+        keyboardProfiles.values.contains { $0.role == .english || $0.role == .macro }
+    }
+
+    var hasAnyMacroKeyboardRule: Bool {
+        keyboardProfiles.values.contains { $0.role == .macro && !$0.macros.isEmpty }
+    }
+
+    var hasAnyMacroKeyboard: Bool {
+        keyboardProfiles.values.contains { $0.role == .macro }
+    }
+}
+
+/// Manages macOS global `TISRomanSwitchState` ("Use Caps Lock key to switch to and from ABC")
+/// using documented CoreFoundation Preferences APIs so Caps Lock stays inside Volley 速录.
+enum SystemCapsLockSwitchManager {
+    private static let key = "TISRomanSwitchState" as CFString
+
+    static var isSystemCapsLockSwitchEnabled: Bool {
+        CFPreferencesAppSynchronize(kCFPreferencesAnyApplication)
+        guard let raw = CFPreferencesCopyValue(
+            key,
+            kCFPreferencesAnyApplication,
+            kCFPreferencesCurrentUser,
+            kCFPreferencesAnyHost
+        ) else {
+            return false
+        }
+        if let num = raw as? NSNumber {
+            return num.intValue != 0
+        }
+        return false
+    }
+
+    @discardableResult
+    static func setSystemCapsLockSwitch(enabled: Bool) -> Bool {
+        let num = NSNumber(value: enabled ? 1 : 0)
+        CFPreferencesSetValue(
+            key,
+            num,
+            kCFPreferencesAnyApplication,
+            kCFPreferencesCurrentUser,
+            kCFPreferencesAnyHost
+        )
+        let synced = CFPreferencesSynchronize(
+            kCFPreferencesAnyApplication,
+            kCFPreferencesCurrentUser,
+            kCFPreferencesAnyHost
+        )
+        let center = DistributedNotificationCenter.default()
+        center.postNotificationName(
+            NSNotification.Name("AppleEnabledInputSourcesChangedNotification"),
+            object: nil,
+            userInfo: nil,
+            deliverImmediately: true
+        )
+        center.postNotificationName(
+            NSNotification.Name("com.apple.Carbon.TISNotifyEnabledKeyboardInputSourcesChanged"),
+            object: nil,
+            userInfo: nil,
+            deliverImmediately: true
+        )
+        return synced
+    }
+
+    static func disableIfConfigured() {
+        guard VolleySettings.shared.autoDisableSystemCapsLockSwitch else { return }
+        if isSystemCapsLockSwitchEnabled {
+            setSystemCapsLockSwitch(enabled: false)
         }
     }
 }

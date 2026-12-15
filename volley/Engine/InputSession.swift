@@ -125,6 +125,27 @@ public nonisolated final class InputSession {
         recompute()
     }
 
+    /// Upgrades the just-appended single sequential key into a simultaneous 2-key chord token synchronously.
+    /// Returns true if upgraded; returns false if the last token was not a 1-key sequential token.
+    @discardableResult
+    public func upgradeLastKeyToChord(_ second: Character, prioritizeByFrequency: Bool = true) -> Bool {
+        guard let last = tokens.last,
+              !last.isChord,
+              last.rawKeys.count == 1,
+              let first = last.rawKeys.first,
+              rawBuffer.count + 1 <= maxBufferLength else {
+            return false
+        }
+        let pair = String([first, Character(second.lowercased())])
+        tokens[tokens.count - 1] = InputToken(
+            rawKeys: pair,
+            isChord: true,
+            prioritizeByFrequency: prioritizeByFrequency
+        )
+        recompute()
+        return true
+    }
+
     public func deleteBackward() {
         guard !tokens.isEmpty else { return }
         // Deleting a 2-key chord removes the entire chorded syllable in one Backspace

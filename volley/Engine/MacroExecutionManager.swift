@@ -1,0 +1,745 @@
+//
+//  MacroExecutionManager.swift
+//  volley
+//
+//  Global macro interception (via CGEventTap when Accessibility is granted)
+//  and execution engine supporting:
+//    1. 输入文本 (insertText)
+//    2. 功能键 (functionKey — virtual shortcuts & media/system keys)
+//    3. 运行脚本 (runScript — /bin/zsh shell execution)
+//
+
+import AppKit
+import ApplicationServices
+import Carbon.HIToolbox
+import Combine
+import Foundation
+import InputMethodKit
+import os
+
+struct MacroScriptResult: Equatable {
+    let exitCode: Int32
+    let stdout: String
+    let stderr: String
+}
+
+final class MacroExecutionManager: ObservableObject {
+    static let shared = MacroExecutionManager()
+
+    private static let logger = Logger(subsystem: "cn.netkiller.inputmethod.volley", category: "MacroExec")
+    private static let syntheticEventMagic: Int64 = 0x564F_4C4C_4559_4D43 // "VOLLEYMC"
+
+    @Published private(set) var hasAccessibilityPermission: Bool = false
+    @Published private(set) var isEventTapActive: Bool = false
+    @Published private(set) var lastExecutionStatus: String? = nil
+    @Published private(set) var lastExecutionIsError: Bool = false
+
+    private let dedupLock = NSLock()
+    private var lastTriggerUptimeByMacroID: [UUID: UInt64] = [:]
+    private var swallowedKeyCodes: Set<UInt16> = []
+
+    /// Tracks a pressed standalone modifier key so tapping e.g. Right Option alone can trigger a macro,
+    /// while holding it as part of a combo (Option+A) cancels standalone triggering.
+    private var pendingStandaloneModifierKeyCode: UInt16? = nil
+    private var pendingStandaloneModifierDeviceID: String? = nil
+    private var pendingStandaloneModifierVendorID: Int = 0
+    private var pendingStandaloneModifierProductID: Int = 0
+
+    private var eventTap: CFMachPort? = nil
+    private var runLoopSource: CFRunLoopSource? = nil
+
+    /// Optional callback registered by VolleyInputController to insert text into the active IMKTextInput client.
+    var activeIMKTextInserter: ((String) -> Bool)? = nil
+
+    private init() {
+        hasAccessibilityPermission = AXIsProcessTrusted()
+    }
+
+    // MARK: - Accessibility Permission & Lifecycle
+
+    func start() {
+        refreshPermissionAndTap()
+    }
+
+    func stop() {
+        teardownEventTap()
+    }
+
+    func refreshPermissionAndTap() {
+        let trusted = AXIsProcessTrusted()
+        DispatchQueue.main.async { [weak self] in
+            if self?.hasAccessibilityPermission != trusted {
+                self?.hasAccessibilityPermission = trusted
+            }
+        }
+
+        if trusted {
+            if eventTap == nil {
+                setupEventTap()
+            } else if let tap = eventTap {
+                CGEvent.tapEnable(tap: tap, enable: true)
+                let enabled = CGEvent.tapIsEnabled(tap: tap)
+                DispatchQueue.main.async { [weak self] in
+                    if self?.isEventTapActive != enabled {
+                        self?.isEventTapActive = enabled
+                    }
+                }
+            }
+        } else {
+            teardownEventTap()
+        }
+    }
+
+    @discardableResult
+    func requestAccessibilityPermission() -> Bool {
+        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        let trusted = AXIsProcessTrustedWithOptions(options)
+        DispatchQueue.main.async { [weak self] in
+            self?.hasAccessibilityPermission = trusted
+            if trusted {
+                self?.setupEventTap()
+            }
+        }
+        return trusted
+    }
+
+    func openAccessibilitySettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    // MARK: - CGEventTap Setup
+
+    private func setupEventTap() {
+        teardownEventTap()
+
+        // Include keyUp and NX_SYSDEFINED (rawValue 14) so macOS Brightness Down/Up events translated from
+        // PC Scroll Lock (0x47 -> F14) and Pause (0x48 -> F15) are intercepted BEFORE BezelServices/WindowServer!
+        let sysDefinedEventMask = CGEventMask(1) << 14
+        let mask = (CGEventMask(1) << CGEventType.keyDown.rawValue)
+            | (CGEventMask(1) << CGEventType.keyUp.rawValue)
+            | (CGEventMask(1) << CGEventType.flagsChanged.rawValue)
+            | sysDefinedEventMask
+
+        let refcon = Unmanaged.passUnretained(self).toOpaque()
+        let callback: CGEventTapCallBack = { _, type, event, userInfo in
+            guard let userInfo else {
+                return Unmanaged.passUnretained(event)
+            }
+            let manager = Unmanaged<MacroExecutionManager>.fromOpaque(userInfo).takeUnretainedValue()
+            return manager.handleTapEvent(type: type, event: event)
+        }
+
+        // Prefer .cghidEventTap so we sit BEFORE WindowServer's brightness/system hotkey translation
+        // (F14/ScrLk -> Brightness Down, F15/Pause -> Brightness Up). Fall back to .cgSessionEventTap if unavailable.
+        let tapLocationName: String
+        let createdTap: CFMachPort?
+        if let hidTap = CGEvent.tapCreate(
+            tap: .cghidEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: mask,
+            callback: callback,
+            userInfo: refcon
+        ) {
+            createdTap = hidTap
+            tapLocationName = "cghidEventTap"
+        } else {
+            createdTap = CGEvent.tapCreate(
+                tap: .cgSessionEventTap,
+                place: .headInsertEventTap,
+                options: .defaultTap,
+                eventsOfInterest: mask,
+                callback: callback,
+                userInfo: refcon
+            )
+            tapLocationName = "cgSessionEventTap"
+        }
+
+        guard let tap = createdTap else {
+            Self.logger.warning("Failed to create CGEventTap (Accessibility permission may not be active yet)")
+            DispatchQueue.main.async { [weak self] in
+                self?.isEventTapActive = false
+            }
+            return
+        }
+
+        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
+
+        eventTap = tap
+        runLoopSource = source
+        DispatchQueue.main.async { [weak self] in
+            self?.isEventTapActive = true
+        }
+        Self.logger.notice("Global macro \(tapLocationName, privacy: .public) activated")
+    }
+
+    private func teardownEventTap() {
+        if let tap = eventTap {
+            CGEvent.tapEnable(tap: tap, enable: false)
+        }
+        if let source = runLoopSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+        }
+        runLoopSource = nil
+        eventTap = nil
+        DispatchQueue.main.async { [weak self] in
+            self?.isEventTapActive = false
+        }
+    }
+
+    // MARK: - CGEventTap Callback
+
+    private func handleTapEvent(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            if let tap = eventTap {
+                CGEvent.tapEnable(tap: tap, enable: true)
+            }
+            return Unmanaged.passUnretained(event)
+        }
+
+        // Never re-intercept synthetic events emitted by our own macro actions
+        if event.getIntegerValueField(.eventSourceUserData) == Self.syntheticEventMagic {
+            return Unmanaged.passUnretained(event)
+        }
+
+        // Intercept NX_SYSDEFINED (type 14) media/brightness keys translated from PC ScrLk (F14) & Pause (F15)
+        if type.rawValue == 14 {
+            return handleSystemDefinedTapEvent(event)
+        }
+
+        let rawKeyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
+        // macOS maps PC Scroll Lock (0x47 -> F14/107) and Pause (0x48 -> F15/113) to Brightness Down (145)
+        // and Brightness Up (144) on many keyboard configs; normalize them so matching & swallowing work uniformly.
+        let keyCode: UInt16
+        let isBrightnessVirtualKey: Bool
+        switch rawKeyCode {
+        case 145: // Apple Brightness Down virtual key -> F14 / ScrLk
+            keyCode = UInt16(kVK_F14)
+            isBrightnessVirtualKey = true
+        case 144: // Apple Brightness Up virtual key -> F15 / Pause
+            keyCode = UInt16(kVK_F15)
+            isBrightnessVirtualKey = true
+        case UInt16(kVK_F14), UInt16(kVK_F15):
+            keyCode = rawKeyCode
+            isBrightnessVirtualKey = true
+        default:
+            keyCode = rawKeyCode
+            isBrightnessVirtualKey = false
+        }
+
+        // Swallow matching keyUp for any keyDown we previously swallowed
+        if type == .keyUp {
+            if swallowedKeyCodes.remove(rawKeyCode) != nil || swallowedKeyCodes.remove(keyCode) != nil {
+                return nil
+            }
+            if SettingsWindowController.shared.isWindowKey && SettingsWindowController.shared.shouldSwallowEventsForScan {
+                return nil
+            }
+            return Unmanaged.passUnretained(event)
+        }
+
+        // While actively scanning a macro key (or within 600ms after HID scan completed) in Preferences,
+        // swallow keyDown at the HID tap level so system keys (ScrLk/F14/145, Pause/F15/144, Cmd+Space, etc.)
+        // never leak to macOS while IOHIDManager captures the raw hardware scan code cleanly.
+        if SettingsWindowController.shared.isWindowKey {
+            pendingStandaloneModifierKeyCode = nil
+            if type == .keyDown,
+               SettingsWindowController.shared.shouldSwallowEventsForScan,
+               KeyboardDeviceManager.shared.hasInputMonitoringPermission {
+                let mods = Self.nsModifiers(from: event.flags)
+                if !(mods == [.command] && keyCode == UInt16(kVK_ANSI_Q)) {
+                    swallowedKeyCodes.insert(rawKeyCode)
+                    swallowedKeyCodes.insert(keyCode)
+
+                    // Safety net: if a key (such as DEL / ForwardDelete) is swallowed here during active scanning
+                    // and IOHIDManager did not already complete the scan within 35ms, complete it from this CGEvent.
+                    if SettingsWindowController.shared.isScanningMacro && !HIDKeyMapping.isModifierKeyCode(keyCode) {
+                        let capturedKeyCode = keyCode
+                        let capturedMods = mods
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.035) {
+                            SettingsWindowController.shared.completeMacroScanFromTapBackupIfStillScanning(
+                                keyCode: capturedKeyCode,
+                                modifiers: capturedMods
+                            )
+                        }
+                    }
+                    return nil
+                }
+            }
+            return Unmanaged.passUnretained(event)
+        }
+
+        let settings = VolleySettings.shared
+        guard settings.hasAnyMacroKeyboard else {
+            return Unmanaged.passUnretained(event)
+        }
+
+        let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+
+        if type == .flagsChanged {
+            return handleFlagsChangedTapEvent(keyCode: keyCode, event: event, settings: settings)
+        }
+
+        guard type == .keyDown else {
+            return Unmanaged.passUnretained(event)
+        }
+
+        // Any regular keyDown cancels standalone modifier detection
+        pendingStandaloneModifierKeyCode = nil
+
+        let keyboardManager = KeyboardDeviceManager.shared
+        let connected = keyboardManager.connectedKeyboards
+        let connectedIDs = Set(connected.map(\.id))
+
+        var source = keyboardManager.resolveKeyboardSource(forKeyCode: keyCode, isRepeat: isRepeat)
+        if source == nil, connected.count == 1, let sole = connected.first {
+            source = KeyboardDeviceManager.ResolvedKeyboardSource(
+                deviceID: sole.id,
+                vendorID: sole.vendorID,
+                productID: sole.productID,
+                hidUsage: HIDKeyMapping.hidUsage(forMacKeyCode: keyCode)
+            )
+        }
+
+        guard let src = source else {
+            return Unmanaged.passUnretained(event)
+        }
+
+        let role = settings.keyboardRole(
+            forDeviceID: src.deviceID,
+            vendorID: src.vendorID,
+            productID: src.productID,
+            connectedIDs: connectedIDs
+        )
+        guard role == .macro else {
+            return Unmanaged.passUnretained(event)
+        }
+
+        let modifiers = Self.nsModifiers(from: event.flags)
+        if let macro = settings.matchingMacro(
+            forDeviceID: src.deviceID,
+            vendorID: src.vendorID,
+            productID: src.productID,
+            connectedIDs: connectedIDs,
+            keyCode: keyCode,
+            hidUsage: src.hidUsage,
+            modifiers: modifiers
+        ) {
+            // Swallow key repeat without re-triggering
+            if isRepeat {
+                swallowedKeyCodes.insert(rawKeyCode)
+                swallowedKeyCodes.insert(keyCode)
+                return nil
+            }
+
+            // Dispatch macro execution asynchronously off the CGEventTap callback so IMK XPC or
+            // CGEvent posting never stalls WindowServer's event tap.
+            swallowedKeyCodes.insert(rawKeyCode)
+            swallowedKeyCodes.insert(keyCode)
+            DispatchQueue.main.async { [weak self] in
+                self?.execute(macro: macro)
+            }
+            // Swallow original event so app shortcuts (e.g. Cmd+O Open dialog) and F14/F15 brightness do not also fire!
+            return nil
+        }
+
+        // On a keyboard dedicated to Macro mode, prevent ScrLk (F14/145) & Pause (F15/144) from adjusting screen brightness
+        if isBrightnessVirtualKey {
+            swallowedKeyCodes.insert(rawKeyCode)
+            swallowedKeyCodes.insert(keyCode)
+            return nil
+        }
+
+        return Unmanaged.passUnretained(event)
+    }
+
+    private func handleFlagsChangedTapEvent(
+        keyCode: UInt16,
+        event: CGEvent,
+        settings: VolleySettings
+    ) -> Unmanaged<CGEvent>? {
+        guard HIDKeyMapping.isModifierKeyCode(keyCode),
+              let flag = HIDKeyMapping.modifierFlag(forKeyCode: keyCode) else {
+            return Unmanaged.passUnretained(event)
+        }
+
+        let modifiers = Self.nsModifiers(from: event.flags)
+        let isPressed: Bool
+        if flag == .capsLock {
+            isPressed = event.flags.contains(.maskAlphaShift)
+        } else if flag == .function {
+            isPressed = event.flags.contains(.maskSecondaryFn)
+        } else {
+            isPressed = modifiers.contains(flag)
+        }
+
+        let keyboardManager = KeyboardDeviceManager.shared
+        let connected = keyboardManager.connectedKeyboards
+        let connectedIDs = Set(connected.map(\.id))
+
+        if isPressed {
+            var source = keyboardManager.resolveKeyboardSource(forKeyCode: keyCode, isRepeat: false)
+            if source == nil, connected.count == 1, let sole = connected.first {
+                source = KeyboardDeviceManager.ResolvedKeyboardSource(
+                    deviceID: sole.id,
+                    vendorID: sole.vendorID,
+                    productID: sole.productID,
+                    hidUsage: HIDKeyMapping.hidUsage(forMacKeyCode: keyCode)
+                )
+            }
+            if let src = source,
+               settings.keyboardRole(forDeviceID: src.deviceID, vendorID: src.vendorID, productID: src.productID, connectedIDs: connectedIDs) == .macro {
+                pendingStandaloneModifierKeyCode = keyCode
+                pendingStandaloneModifierDeviceID = src.deviceID
+                pendingStandaloneModifierVendorID = src.vendorID
+                pendingStandaloneModifierProductID = src.productID
+            } else {
+                pendingStandaloneModifierKeyCode = nil
+            }
+        } else if pendingStandaloneModifierKeyCode == keyCode,
+                  let devID = pendingStandaloneModifierDeviceID {
+            let vid = pendingStandaloneModifierVendorID
+            let pid = pendingStandaloneModifierProductID
+            pendingStandaloneModifierKeyCode = nil
+            pendingStandaloneModifierDeviceID = nil
+
+            if let macro = settings.matchingMacro(
+                forDeviceID: devID,
+                vendorID: vid,
+                productID: pid,
+                connectedIDs: connectedIDs,
+                keyCode: keyCode,
+                hidUsage: HIDKeyMapping.hidUsage(forMacKeyCode: keyCode),
+                modifiers: []
+            ) {
+                DispatchQueue.main.async { [weak self] in
+                    self?.execute(macro: macro)
+                }
+            }
+        }
+
+        return Unmanaged.passUnretained(event)
+    }
+
+    /// Intercepts macOS NX_SYSDEFINED (subtype 8) auxiliary key events such as Brightness Down (3)
+    /// and Brightness Up (2), which macOS generates from PC Scroll Lock (0x47 -> F14) and Pause (0x48 -> F15).
+    private func handleSystemDefinedTapEvent(_ event: CGEvent) -> Unmanaged<CGEvent>? {
+        guard let nsEvent = NSEvent(cgEvent: event),
+              nsEvent.type == .systemDefined,
+              nsEvent.subtype.rawValue == 8 else {
+            return Unmanaged.passUnretained(event)
+        }
+
+        let data1 = nsEvent.data1
+        let nxKeyType = (data1 & 0xFFFF_0000) >> 16
+        let keyState = (data1 & 0x0000_FF00) >> 8
+        let isKeyDown = (keyState == 0x0A)
+        let isKeyUp = (keyState == 0x0B)
+        let isRepeat = (data1 & 0x1) != 0
+
+        guard isKeyDown || isKeyUp else {
+            return Unmanaged.passUnretained(event)
+        }
+
+        // Map macOS Brightness Down (3) / Brightness Up (2) to F14 (ScrLk 0x47) / F15 (Pause 0x48)
+        let mappedKeyCode: UInt16
+        let expectedHIDUsage: UInt32
+        switch nxKeyType {
+        case 3: // NX_KEYTYPE_BRIGHTNESS_DOWN <- Scroll Lock (0x47) / F14
+            mappedKeyCode = UInt16(kVK_F14)
+            expectedHIDUsage = 0x47
+        case 2: // NX_KEYTYPE_BRIGHTNESS_UP <- Pause (0x48) / F15
+            mappedKeyCode = UInt16(kVK_F15)
+            expectedHIDUsage = 0x48
+        default:
+            return Unmanaged.passUnretained(event)
+        }
+
+        // While scanning a macro key (or within 600ms after HID scan completed) in Preferences,
+        // swallow Brightness Down/Up so ScrLk/Pause never dim/brighten the screen!
+        if SettingsWindowController.shared.isWindowKey && SettingsWindowController.shared.shouldSwallowEventsForScan {
+            return nil
+        }
+
+        let settings = VolleySettings.shared
+        guard settings.hasAnyMacroKeyboard else {
+            return Unmanaged.passUnretained(event)
+        }
+
+        let keyboardManager = KeyboardDeviceManager.shared
+        let connected = keyboardManager.connectedKeyboards
+        let connectedIDs = Set(connected.map(\.id))
+
+        var source = keyboardManager.resolveKeyboardSource(forKeyCode: mappedKeyCode, isRepeat: isRepeat || isKeyUp)
+        if source == nil, connected.count == 1, let sole = connected.first {
+            source = KeyboardDeviceManager.ResolvedKeyboardSource(
+                deviceID: sole.id,
+                vendorID: sole.vendorID,
+                productID: sole.productID,
+                hidUsage: expectedHIDUsage
+            )
+        }
+
+        guard let src = source else {
+            return Unmanaged.passUnretained(event)
+        }
+
+        let role = settings.keyboardRole(
+            forDeviceID: src.deviceID,
+            vendorID: src.vendorID,
+            productID: src.productID,
+            connectedIDs: connectedIDs
+        )
+        guard role == .macro else {
+            return Unmanaged.passUnretained(event)
+        }
+
+        let modifiers = Self.nsModifiers(from: event.flags)
+        if let macro = settings.matchingMacro(
+            forDeviceID: src.deviceID,
+            vendorID: src.vendorID,
+            productID: src.productID,
+            connectedIDs: connectedIDs,
+            keyCode: mappedKeyCode,
+            hidUsage: src.hidUsage ?? expectedHIDUsage,
+            modifiers: modifiers
+        ) {
+            if isKeyDown && !isRepeat {
+                DispatchQueue.main.async { [weak self] in
+                    self?.execute(macro: macro)
+                }
+            }
+        }
+        // Always swallow ScrLk/Pause brightness events coming from a macro-mode keyboard!
+        return nil
+    }
+
+    // MARK: - Macro Execution
+
+    /// Executes a macro action with short-window deduplication so fallback paths never fire twice.
+    @discardableResult
+    func execute(macro: KeyboardMacro, directTextInserter: ((String) -> Void)? = nil, bypassDedup: Bool = false) -> Bool {
+        if !bypassDedup && !markTriggerIfNotDuplicate(macroID: macro.id) {
+            return false
+        }
+
+        switch macro.actionType {
+        case .insertText:
+            executeInsertText(macro.outputText, directTextInserter: directTextInserter)
+            return true
+
+        case .functionKey:
+            if let fnKey = macro.resolvedFunctionKey {
+                executeFunctionKey(fnKey)
+                publishStatus("已触发功能键：\(fnKey.displayTitle)", isError: false)
+                return true
+            }
+            return false
+
+        case .runScript:
+            executeShellScript(macro.scriptCommand)
+            return true
+        }
+    }
+
+    private func markTriggerIfNotDuplicate(macroID: UUID) -> Bool {
+        let now = DispatchTime.now().uptimeNanoseconds
+        let dedupWindowNs: UInt64 = 120_000_000 // 120ms
+
+        dedupLock.lock()
+        defer { dedupLock.unlock() }
+
+        if let prev = lastTriggerUptimeByMacroID[macroID], now >= prev, (now - prev) < dedupWindowNs {
+            return false
+        }
+        lastTriggerUptimeByMacroID[macroID] = now
+        return true
+    }
+
+    // MARK: - Action 1: 输入文本
+
+    private func executeInsertText(_ text: String, directTextInserter: ((String) -> Void)?) {
+        guard !text.isEmpty else { return }
+
+        if let directTextInserter {
+            directTextInserter(text)
+            publishStatus("已输入文本：\(text)", isError: false)
+            return
+        }
+
+        let work = { [weak self] in
+            if let inserter = self?.activeIMKTextInserter, inserter(text) {
+                self?.publishStatus("已输入文本：\(text)", isError: false)
+                return
+            }
+            Self.postUnicodeTextViaCGEvent(text)
+            self?.publishStatus("已输入文本：\(text)", isError: false)
+        }
+
+        if Thread.isMainThread {
+            work()
+        } else {
+            DispatchQueue.main.async(execute: work)
+        }
+    }
+
+    private static func postUnicodeTextViaCGEvent(_ text: String) {
+        let source = CGEventSource(stateID: .hidSystemState)
+        let utf16Units = Array(text.utf16)
+        // CGEventKeyboardSetUnicodeString supports chunks up to 20 UTF-16 units cleanly across apps
+        let chunkSize = 16
+        var offset = 0
+        while offset < utf16Units.count {
+            let end = min(offset + chunkSize, utf16Units.count)
+            let chunk = Array(utf16Units[offset..<end])
+            if let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
+               let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) {
+                down.setIntegerValueField(.eventSourceUserData, value: syntheticEventMagic)
+                up.setIntegerValueField(.eventSourceUserData, value: syntheticEventMagic)
+                chunk.withUnsafeBufferPointer { buf in
+                    if let base = buf.baseAddress {
+                        down.keyboardSetUnicodeString(stringLength: buf.count, unicodeString: base)
+                        up.keyboardSetUnicodeString(stringLength: buf.count, unicodeString: base)
+                    }
+                }
+                down.post(tap: .cghidEventTap)
+                up.post(tap: .cghidEventTap)
+            }
+            offset = end
+        }
+    }
+
+    // MARK: - Action 2: 功能键
+
+    private func executeFunctionKey(_ functionKey: MacroFunctionKey) {
+        switch functionKey.synthesisAction {
+        case let .virtualKey(keyCode, flags):
+            DispatchQueue.main.async {
+                let source = CGEventSource(stateID: .hidSystemState)
+                if let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
+                   let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) {
+                    down.flags = flags
+                    up.flags = flags
+                    down.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventMagic)
+                    up.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventMagic)
+                    down.post(tap: .cghidEventTap)
+                    up.post(tap: .cghidEventTap)
+                }
+            }
+
+        case let .systemMediaKey(nxKeyType):
+            DispatchQueue.main.async {
+                Self.postSystemMediaKey(nxKeyType: nxKeyType, keyDown: true)
+                Self.postSystemMediaKey(nxKeyType: nxKeyType, keyDown: false)
+            }
+        }
+    }
+
+    private static func postSystemMediaKey(nxKeyType: Int32, keyDown: Bool) {
+        let flags = NSEvent.ModifierFlags(rawValue: keyDown ? 0x0a00 : 0x0b00)
+        let data1 = (Int(nxKeyType) << 16) | ((keyDown ? 0x0a : 0x0b) << 8)
+        guard let nsEvent = NSEvent.otherEvent(
+            with: .systemDefined,
+            location: .zero,
+            modifierFlags: flags,
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            subtype: 8,
+            data1: data1,
+            data2: -1
+        ), let cgEvent = nsEvent.cgEvent else {
+            return
+        }
+        cgEvent.setIntegerValueField(.eventSourceUserData, value: syntheticEventMagic)
+        cgEvent.post(tap: .cghidEventTap)
+    }
+
+    // MARK: - Action 3: 运行脚本
+
+    func executeShellScript(_ script: String, completion: ((MacroScriptResult) -> Void)? = nil) {
+        let trimmed = script.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = Self.runZshScriptSynchronously(trimmed)
+            if result.exitCode == 0 {
+                Self.logger.info("Macro script succeeded: \(trimmed, privacy: .public)")
+                self?.publishStatus("脚本已执行完成：\(trimmed)", isError: false)
+            } else {
+                let errText = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                Self.logger.error("Macro script exited with \(result.exitCode): \(errText, privacy: .public)")
+                let msg = errText.isEmpty
+                    ? "脚本执行失败（退出码 \(result.exitCode)）"
+                    : "脚本执行失败（\(result.exitCode)）：\(errText)"
+                self?.publishStatus(msg, isError: true)
+            }
+            if let completion {
+                DispatchQueue.main.async {
+                    completion(result)
+                }
+            }
+        }
+    }
+
+    static func runZshScriptSynchronously(_ script: String) -> MacroScriptResult {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        process.arguments = ["-c", script]
+        process.currentDirectoryURL = FileManager.default.homeDirectoryForCurrentUser
+
+        var env = ProcessInfo.processInfo.environment
+        let standardPaths = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        if let existing = env["PATH"], !existing.isEmpty {
+            env["PATH"] = "\(existing):\(standardPaths)"
+        } else {
+            env["PATH"] = standardPaths
+        }
+        process.environment = env
+
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        process.standardOutput = stdoutPipe
+        process.standardError = stderrPipe
+
+        do {
+            try process.run()
+            process.waitUntilExit()
+            let outData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+            let errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+            return MacroScriptResult(
+                exitCode: process.terminationStatus,
+                stdout: String(data: outData, encoding: .utf8) ?? "",
+                stderr: String(data: errData, encoding: .utf8) ?? ""
+            )
+        } catch {
+            return MacroScriptResult(
+                exitCode: -1,
+                stdout: "",
+                stderr: error.localizedDescription
+            )
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func publishStatus(_ message: String, isError: Bool) {
+        DispatchQueue.main.async { [weak self] in
+            self?.lastExecutionStatus = message
+            self?.lastExecutionIsError = isError
+        }
+    }
+
+    private static func nsModifiers(from flags: CGEventFlags) -> NSEvent.ModifierFlags {
+        var result: NSEvent.ModifierFlags = []
+        if flags.contains(.maskCommand) { result.insert(.command) }
+        if flags.contains(.maskAlternate) { result.insert(.option) }
+        if flags.contains(.maskControl) { result.insert(.control) }
+        if flags.contains(.maskShift) { result.insert(.shift) }
+        return result
+    }
+}

@@ -23,6 +23,9 @@ if [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ] && [ "$CONSOLE_USER" 
         /bin/launchctl asuser "$CONSOLE_UID" "$SCRIPT_DIR/register_ime" "$APP_PATH" || true
     fi
 
+    # Disable macOS "Use Caps Lock key to switch to ABC" so Caps Lock stays inside Volley
+    /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/defaults write -g TISRomanSwitchState -int 0 || true
+
     # Refresh macOS input menu bar cache
     /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/killall TextInputMenuAgent 2>/dev/null || true
 fi

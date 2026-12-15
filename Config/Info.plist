@@ -29,7 +29,7 @@
 	<key>InputMethodServerControllerClass</key>
 	<string>VolleyInputController</string>
 	<key>TICapsLockLanguageSwitchCapable</key>
-	<true/>
+	<false/>
 	<key>tsInputMethodCharacterRepertoireKey</key>
 	<array>
 		<string>Hans</string>

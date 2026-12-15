@@ -6,6 +6,10 @@
 	objectVersion = 110;
 	objects = {
 
+/* Begin PBXBuildFile section */
+		B57799C130CFDF2600381B82 /* llama in Copy Llama Runtime */ = {isa = PBXBuildFile; fileRef = B57799C030CFDF2600381B82 /* llama */; };
+/* End PBXBuildFile section */
+
 /* Begin PBXContainerItemProxy section */
 		B57799A230CFDF2600381B82 /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
@@ -23,7 +27,22 @@
 		};
 /* End PBXContainerItemProxy section */
 
+/* Begin PBXCopyFilesBuildPhase section */
+		B57799C230CFDF2600381B82 /* Copy Llama Runtime */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 7;
+			files = (
+				B57799C130CFDF2600381B82 /* llama in Copy Llama Runtime */,
+			);
+			name = "Copy Llama Runtime";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
 /* Begin PBXFileReference section */
+		B57799C030CFDF2600381B82 /* llama */ = {isa = PBXFileReference; lastKnownFileType = folder; name = llama; path = ThirdParty/llama; sourceTree = "<group>"; };
 		B577999230CFDF2400381B82 /* volley.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = volley.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		B57799A130CFDF2600381B82 /* volleyTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = volleyTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		B57799AB30CFDF2600381B82 /* volleyUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = volleyUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -72,6 +91,7 @@
 				B577999430CFDF2400381B82 /* volley */,
 				B57799A430CFDF2600381B82 /* volleyTests */,
 				B57799AE30CFDF2600381B82 /* volleyUITests */,
+				B57799C030CFDF2600381B82 /* llama */,
 				B577999330CFDF2400381B82 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -96,6 +116,7 @@
 				B577998E30CFDF2400381B82 /* Sources */,
 				B577998F30CFDF2400381B82 /* Frameworks */,
 				B577999030CFDF2400381B82 /* Resources */,
+				B57799C230CFDF2600381B82 /* Copy Llama Runtime */,
 			);
 			buildRules = (
 			);

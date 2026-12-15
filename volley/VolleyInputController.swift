@@ -3,11 +3,12 @@
 //  volley
 //
 //  InputMethodKit controller for Volley 速录.
-//  Supports simultaneous chorded Shuangpin (并击双拼), all 8 mainstream layouts,
-//  dynamic user frequency memory, Apple-style Caps Lock switching, and Preferences UI.
+//  All handled keyDown events update markedText/insertText SYNCHRONOUSLY so
+//  browsers, Electron, WebViews, and native macOS apps never duplicate keystrokes.
 //
 
 import AppKit
+import Carbon
 import Foundation
 import InputMethodKit
 
@@ -45,10 +46,31 @@ final class VolleyInputController: IMKInputController {
     private var shiftPressedAlone: Bool = false
     private var shiftPressTimestamp: TimeInterval = 0
 
-    // Chord (并击) time-window buffering state
-    private var pendingChordKey: Character? = nil
-    private var pendingChordTimestamp: TimeInterval = 0
-    private var pendingChordTimer: DispatchWorkItem? = nil
+    // Synchronous chord tracking: records the 1st key of a new syllable (already shown in markedText!)
+    private var lastChordCandidateKey: Character? = nil
+    private var lastChordCandidateTimestamp: TimeInterval = 0
+
+    // Pending leading `;` (already shown synchronously in markedText so browsers never duplicate it!)
+    private var hasPendingLeadingSemicolon: Bool = false
+    private var pendingSemicolonTimestamp: TimeInterval = 0
+    private var pendingSemicolonTimer: DispatchWorkItem? = nil
+
+    // Local AI sentence continuation state (strictly async, never blocks keystrokes)
+    private let completionContextBuffer = CompletionContextBuffer()
+    private var activeCompletionText: String? = nil
+    private var completionDebounceWorkItem: DispatchWorkItem? = nil
+    private var completionTask: Task<Void, Never>? = nil
+    private var completionRequestSerial: UInt64 = 0
+
+    // English mode word prediction state (uses IMK markedText while prediction is active so Tab/Esc/Return work in 100% of apps)
+    private var englishWordBuffer: String = ""
+    private var englishWordIsMarked: Bool = false
+    private var activeEnglishPredictions: [EnglishPrediction] = []
+    private var highlightedEnglishIndex: Int = 0
+
+    // Tracks last physical keyboard & role for multi-keyboard switching feedback
+    private var lastActiveKeyboardDeviceID: String? = nil
+    private var lastActiveKeyboardRole: KeyboardInputRole? = nil
 
     // MARK: - Mode & Settings Helpers
 
@@ -76,84 +98,341 @@ final class VolleyInputController: IMKInputController {
         session.enableChordAutoReorder = settings.enableChordAutoReorder
     }
 
-    // MARK: - Chord Buffer Management
+    // MARK: - Chord Tracking Helpers
 
-    private func isChordEligibleKey(_ ch: Character, scheme: ShuangpinScheme) -> Bool {
-        if ch >= "a" && ch <= "z" {
-            return true
-        }
-        if ch == ";" && scheme.usesSemicolonFinal {
-            return true
-        }
-        return false
+    private func clearChordTracking() {
+        lastChordCandidateKey = nil
+        lastChordCandidateTimestamp = 0
     }
 
-    private func cancelPendingChordTimer() {
-        pendingChordTimer?.cancel()
-        pendingChordTimer = nil
+    private func cancelPendingSemicolonTimer() {
+        pendingSemicolonTimer?.cancel()
+        pendingSemicolonTimer = nil
     }
 
-    private func clearPendingChord() {
-        cancelPendingChordTimer()
-        pendingChordKey = nil
-        pendingChordTimestamp = 0
+    private func clearPendingSemicolonState() {
+        cancelPendingSemicolonTimer()
+        hasPendingLeadingSemicolon = false
+        pendingSemicolonTimestamp = 0
     }
 
-    /// Flushes a buffered single key (either as Chinese semicolon `；` or as the 1st sequential Shuangpin key).
-    private func flushPendingChordKey(session: InputSession, client: IMKTextInput) {
-        guard let key = pendingChordKey else { return }
-        clearPendingChord()
+    /// Commits a marked leading `;` as Chinese punctuation `；` when no compatible chord key arrived in time.
+    private func flushPendingLeadingSemicolon(session: InputSession, client: IMKTextInput) {
+        guard hasPendingLeadingSemicolon else { return }
+        clearPendingSemicolonState()
 
-        if key == ";" {
-            if session.isComposing {
-                commitAllAndAppend(punctuation: "；", session: session, client: client)
-            } else {
-                insertCommittedText("；", client: client)
-            }
+        if session.isComposing {
+            commitAllAndAppend(punctuation: "；", session: session, client: client)
         } else {
-            session.appendKey(key)
-            refreshCompositionUI(session: session, client: client)
+            insertCommittedText("；", client: client)
         }
     }
 
-    private func beginPendingChordKey(
-        _ key: Character,
-        timestamp: TimeInterval,
-        session: InputSession,
-        client: IMKTextInput
-    ) {
-        cancelPendingChordTimer()
-        pendingChordKey = key
-        pendingChordTimestamp = timestamp
+    private func beginPendingLeadingSemicolon(timestamp: TimeInterval, session: InputSession, client: IMKTextInput) {
+        clearChordTracking()
+        cancelPendingSemicolonTimer()
+        hasPendingLeadingSemicolon = true
+        pendingSemicolonTimestamp = timestamp
+
+        // SYNCHRONOUSLY set markedText so Chromium/Electron/WebKit knows IME handled `;`!
+        let marked = session.isComposing ? (session.preeditText + "；") : "；"
+        setMarkedText(marked, client: client)
 
         let windowSec = Double(VolleySettings.shared.chordWindowMs) / 1000.0
         let work = DispatchWorkItem { [weak self] in
             guard let self,
-                  self.pendingChordKey != nil,
+                  self.hasPendingLeadingSemicolon,
                   let activeSession = self.session,
                   let activeClient = self.client() as? IMKTextInput else {
-                self?.clearPendingChord()
+                self?.clearPendingSemicolonState()
                 return
             }
-            self.flushPendingChordKey(session: activeSession, client: activeClient)
+            self.flushPendingLeadingSemicolon(session: activeSession, client: activeClient)
         }
-        pendingChordTimer = work
+        pendingSemicolonTimer = work
         DispatchQueue.main.asyncAfter(deadline: .now() + windowSec, execute: work)
+    }
+
+    // MARK: - Local AI Completion Helpers
+
+    private func dismissAICompletion() {
+        completionRequestSerial &+= 1
+        completionDebounceWorkItem?.cancel()
+        completionDebounceWorkItem = nil
+        completionTask?.cancel()
+        completionTask = nil
+        activeCompletionText = nil
+        CompletionPanelController.shared.hide()
+    }
+
+    private func readContextBeforeCursor(client: IMKTextInput) -> String {
+        let selected = client.selectedRange()
+        if selected.location != NSNotFound && selected.location > 0 && selected.length == 0 {
+            let maxLookback = 80
+            let start = max(0, selected.location - maxLookback)
+            let length = selected.location - start
+            if length > 0,
+               let attr = client.attributedSubstring(from: NSRange(location: start, length: length)),
+               !attr.string.isEmpty {
+                return attr.string
+            }
+        }
+        return completionContextBuffer.text
+    }
+
+    private func recordCommitAndMaybeScheduleAI(_ text: String, client: IMKTextInput, triggerAI: Bool) {
+        completionContextBuffer.append(text)
+        guard triggerAI else { return }
+
+        let settings = VolleySettings.shared
+        guard settings.enableAICompletion,
+              !isCurrentlyInEnglishMode(),
+              !IsSecureEventInputEnabled(),
+              settings.activeLLMModelURL != nil else {
+            return
+        }
+
+        scheduleAICompletion(client: client)
+    }
+
+    private func scheduleAICompletion(client: IMKTextInput) {
+        dismissAICompletion()
+
+        let settings = VolleySettings.shared
+        guard settings.enableAICompletion,
+              let modelURL = settings.activeLLMModelURL,
+              !IsSecureEventInputEnabled() else {
+            return
+        }
+
+        let serial = completionRequestSerial
+        let debounceSec = Double(settings.llmDebounceMs) / 1000.0
+        let maxChars = settings.llmMaxChars
+        let isBaseModel = settings.activeLLMIsBaseModel
+        let acceptBadge = settings.llmAcceptKey.shortBadge
+
+        let work = DispatchWorkItem { [weak self] in
+            guard let self,
+                  self.completionRequestSerial == serial,
+                  let activeSession = self.session,
+                  !activeSession.isComposing,
+                  !self.hasPendingLeadingSemicolon,
+                  !self.isCurrentlyInEnglishMode(),
+                  !IsSecureEventInputEnabled(),
+                  let activeClient = self.client() as? IMKTextInput else {
+                return
+            }
+
+            let rawContext = self.readContextBeforeCursor(client: activeClient)
+            guard let usableContext = CompletionEngine.extractUsableContext(from: rawContext) else {
+                return
+            }
+
+            let prompt = CompletionEngine.buildPrompt(context: usableContext, isBaseModel: isBaseModel)
+            let maxTokens = CompletionEngine.recommendedMaxTokens(forMaxChars: maxChars)
+
+            self.completionTask = Task { @MainActor [weak self] in
+                guard let response = await LocalLLMServerManager.shared.complete(
+                    prompt: prompt,
+                    maxTokens: maxTokens,
+                    stopSequences: CompletionEngine.defaultStopSequences,
+                    modelURL: modelURL
+                ) else {
+                    return
+                }
+                guard let self,
+                      !Task.isCancelled,
+                      self.completionRequestSerial == serial,
+                      let currentSession = self.session,
+                      !currentSession.isComposing,
+                      !self.hasPendingLeadingSemicolon,
+                      !self.isCurrentlyInEnglishMode(),
+                      let currentClient = self.client() as? IMKTextInput else {
+                    return
+                }
+                guard let suggestion = CompletionEngine.sanitize(
+                    rawOutput: response.text,
+                    context: usableContext,
+                    maxChars: maxChars
+                ) else {
+                    return
+                }
+
+                self.activeCompletionText = suggestion
+                let cursorRect = self.currentCursorRect(for: currentClient)
+                CompletionPanelController.shared.show(
+                    suggestion: suggestion,
+                    acceptBadge: acceptBadge,
+                    cursorRect: cursorRect,
+                    onAccept: { [weak self] in
+                        guard let self,
+                              let textToInsert = self.activeCompletionText,
+                              let targetClient = self.client() as? IMKTextInput else {
+                            return
+                        }
+                        self.dismissAICompletion()
+                        self.insertCommittedText(textToInsert, client: targetClient)
+                        self.completionContextBuffer.append(textToInsert)
+                    },
+                    onDismiss: { [weak self] in
+                        self?.dismissAICompletion()
+                    }
+                )
+            }
+        }
+        completionDebounceWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + debounceSec, execute: work)
+    }
+
+    // MARK: - English Word Prediction Helpers
+
+    private func dismissEnglishPredictions(clearBuffer: Bool = true) {
+        if clearBuffer {
+            englishWordBuffer.removeAll(keepingCapacity: true)
+            englishWordIsMarked = false
+        }
+        activeEnglishPredictions.removeAll(keepingCapacity: true)
+        highlightedEnglishIndex = 0
+        EnglishPredictionPanelController.shared.hide()
+    }
+
+    private func commitMarkedEnglishWordIfNeeded(client: IMKTextInput?, recordForLearning: Bool) {
+        if recordForLearning {
+            recordCompletedEnglishWordIfEligible()
+        }
+        let wordToCommit = englishWordIsMarked ? englishWordBuffer : ""
+        dismissEnglishPredictions(clearBuffer: true)
+        if !wordToCommit.isEmpty, let client {
+            insertCommittedText(wordToCommit, client: client)
+        }
+    }
+
+    private func recordCompletedEnglishWordIfEligible() {
+        let settings = VolleySettings.shared
+        guard settings.enableUserLearning,
+              !IsSecureEventInputEnabled(),
+              englishWordBuffer.count >= 3 else {
+            return
+        }
+        VolleyEngineProvider.shared.englishPredictor?.recordWordCommit(
+            englishWordBuffer,
+            isAcceptedPrediction: false,
+            allowNewWord: settings.enableAutoLearnPhrase
+        )
+    }
+
+    private func isEnglishWordBoundaryKey(keyCode: UInt16, characters: String?) -> Bool {
+        // Space (49), Return (36), Keypad Enter (76), Tab (48)
+        if keyCode == 49 || keyCode == 36 || keyCode == 76 || keyCode == 48 {
+            return true
+        }
+        guard let chars = characters, chars.count == 1, let ch = chars.first else {
+            return false
+        }
+        let boundaryPunct: Set<Character> = [".", ",", "!", "?", ";", ":", ")", "]", "}", "\"", "'", "/", "-"]
+        return boundaryPunct.contains(ch)
+    }
+
+    private func acceptEnglishPrediction(at index: Int, client: IMKTextInput) {
+        guard index >= 0 && index < activeEnglishPredictions.count else {
+            commitMarkedEnglishWordIfNeeded(client: client, recordForLearning: false)
+            return
+        }
+        let pred = activeEnglishPredictions[index]
+        let wasMarked = englishWordIsMarked
+        dismissEnglishPredictions(clearBuffer: true)
+        insertCommittedText(wasMarked ? pred.word : pred.completionSuffix, client: client)
+        let settings = VolleySettings.shared
+        if settings.enableUserLearning && !IsSecureEventInputEnabled() {
+            VolleyEngineProvider.shared.englishPredictor?.recordWordCommit(
+                pred.word,
+                isAcceptedPrediction: true,
+                allowNewWord: settings.enableAutoLearnPhrase
+            )
+        }
+    }
+
+    private func showEnglishPredictionPanel(client: IMKTextInput) {
+        guard !activeEnglishPredictions.isEmpty else {
+            EnglishPredictionPanelController.shared.hide()
+            return
+        }
+        let cursorRect = currentCursorRect(for: client)
+        EnglishPredictionPanelController.shared.update(
+            typedPrefix: englishWordBuffer,
+            predictions: activeEnglishPredictions,
+            highlightedIndex: highlightedEnglishIndex,
+            cursorRect: cursorRect,
+            onSelectIndex: { [weak self] idx in
+                guard let self, let activeClient = self.client() else { return }
+                self.acceptEnglishPrediction(at: idx, client: activeClient)
+            },
+            onDismiss: { [weak self] in
+                guard let self else { return }
+                self.commitMarkedEnglishWordIfNeeded(client: self.client(), recordForLearning: false)
+            }
+        )
+    }
+
+    private func refreshEnglishPredictions(client: IMKTextInput) {
+        let settings = VolleySettings.shared
+        guard settings.enableEnglishPrediction,
+              !IsSecureEventInputEnabled(),
+              englishWordBuffer.count >= 2,
+              let predictor = VolleyEngineProvider.shared.englishPredictor else {
+            dismissEnglishPredictions(clearBuffer: false)
+            return
+        }
+
+        let preds = predictor.predictions(
+            forPrefix: englishWordBuffer,
+            limit: 5,
+            useUserMemory: settings.enableUserLearning
+        )
+        guard !preds.isEmpty else {
+            dismissEnglishPredictions(clearBuffer: false)
+            return
+        }
+
+        activeEnglishPredictions = preds
+        highlightedEnglishIndex = 0
+        showEnglishPredictionPanel(client: client)
     }
 
     // MARK: - IMKInputController Lifecycle
 
     override func activateServer(_ sender: Any!) {
         super.activateServer(sender)
+        SystemCapsLockSwitchManager.disableIfConfigured()
         shiftPressedAlone = false
-        clearPendingChord()
+        clearChordTracking()
+        clearPendingSemicolonState()
+        dismissAICompletion()
+        dismissEnglishPredictions(clearBuffer: true)
+        completionContextBuffer.clear()
         lastCapsLockOn = NSEvent.modifierFlags.contains(.capsLock)
         CandidatePanelController.shared.hide()
+
+        MacroExecutionManager.shared.activeIMKTextInserter = { [weak self] text in
+            guard let self, let activeClient = self.client() as? IMKTextInput else {
+                return false
+            }
+            self.commitActiveCompositionBeforeMacro(client: activeClient)
+            self.insertCommittedText(text, client: activeClient)
+            self.completionContextBuffer.append(text)
+            return true
+        }
     }
 
     override func deactivateServer(_ sender: Any!) {
-        if let session, let textClient = sender as? IMKTextInput {
-            flushPendingChordKey(session: session, client: textClient)
+        MacroExecutionManager.shared.activeIMKTextInserter = nil
+        clearChordTracking()
+        dismissAICompletion()
+        let textClient = (sender as? IMKTextInput) ?? self.client()
+        commitMarkedEnglishWordIfNeeded(client: textClient, recordForLearning: true)
+        completionContextBuffer.clear()
+        if let session, let textClient {
+            flushPendingLeadingSemicolon(session: session, client: textClient)
             if session.isComposing {
                 let result = session.commitHighlightedCandidate()
                 if !result.committedText.isEmpty {
@@ -162,7 +441,7 @@ final class VolleyInputController: IMKInputController {
                 clearMarkedText(client: textClient)
             }
         } else {
-            clearPendingChord()
+            clearPendingSemicolonState()
             session?.clear()
         }
         shiftPressedAlone = false
@@ -171,11 +450,14 @@ final class VolleyInputController: IMKInputController {
     }
 
     override func commitComposition(_ sender: Any!) {
-        let textClient = (sender as? IMKTextInput) ?? (self.client() as? IMKTextInput)
+        clearChordTracking()
+        dismissAICompletion()
+        let textClient = (sender as? IMKTextInput) ?? self.client()
+        commitMarkedEnglishWordIfNeeded(client: textClient, recordForLearning: true)
         if let session, let textClient {
-            flushPendingChordKey(session: session, client: textClient)
+            flushPendingLeadingSemicolon(session: session, client: textClient)
         } else {
-            clearPendingChord()
+            clearPendingSemicolonState()
         }
 
         guard let session, session.isComposing else {
@@ -213,7 +495,7 @@ final class VolleyInputController: IMKInputController {
         menu.addItem(.separator())
 
         let inEnglish = isCurrentlyInEnglishMode()
-        let modeTitle = inEnglish ? "切换到中文模式（Volley 速录）" : "切换到英文模式"
+        let modeTitle = inEnglish ? "切换到中文模式（当前：Volley 英文）" : "切换到 Volley 英文模式"
         let modeItem = NSMenuItem(
             title: modeTitle,
             action: #selector(toggleInputModeMenuAction(_:)),
@@ -222,11 +504,39 @@ final class VolleyInputController: IMKInputController {
         modeItem.target = self
         menu.addItem(modeItem)
 
+        menu.addItem(.separator())
+
+        let websiteItem = NSMenuItem(
+            title: "官网",
+            action: #selector(openOfficialWebsiteMenuAction(_:)),
+            keyEquivalent: ""
+        )
+        websiteItem.target = self
+        menu.addItem(websiteItem)
+
+        let aboutItem = NSMenuItem(
+            title: "关于",
+            action: #selector(showAboutMenuAction(_:)),
+            keyEquivalent: ""
+        )
+        aboutItem.target = self
+        menu.addItem(aboutItem)
+
         return menu
     }
 
     override func showPreferences(_ sender: Any!) {
         SettingsWindowController.shared.show()
+    }
+
+    @objc private func openOfficialWebsiteMenuAction(_ sender: Any?) {
+        if let url = URL(string: "https://ai.netkiller.cn") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    @objc private func showAboutMenuAction(_ sender: Any?) {
+        SettingsWindowController.shared.show(selectedTab: 5)
     }
 
     @objc private func toggleInputModeMenuAction(_ sender: Any?) {
@@ -251,37 +561,186 @@ final class VolleyInputController: IMKInputController {
 
         shiftPressedAlone = false
 
-        // Pass through shortcuts with Command, Control, or Option (flushing pending chord key first)
-        let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        if !modifiers.intersection([.command, .control, .option]).isEmpty {
-            if let session {
-                flushPendingChordKey(session: session, client: textClient)
-            }
-            return false
+        let settings = VolleySettings.shared
+        let keyboardManager = KeyboardDeviceManager.shared
+        let connectedKeyboards = keyboardManager.connectedKeyboards
+        let connectedIDs = Set(connectedKeyboards.map(\.id))
+
+        // Resolve physical source keyboard (fallback to the sole connected keyboard if only one exists)
+        var resolvedSource = keyboardManager.resolveKeyboardSource(
+            forKeyCode: event.keyCode,
+            isRepeat: event.isARepeat
+        )
+        if resolvedSource == nil, connectedKeyboards.count == 1, let sole = connectedKeyboards.first {
+            resolvedSource = KeyboardDeviceManager.ResolvedKeyboardSource(
+                deviceID: sole.id,
+                vendorID: sole.vendorID,
+                productID: sole.productID,
+                hidUsage: HIDKeyMapping.hidUsage(forMacKeyCode: event.keyCode)
+            )
         }
 
-        // Apple-style Caps Lock handling: when Caps Lock (.capsLock) is ON, type English directly.
-        let capsOn = event.modifierFlags.contains(.capsLock)
-        lastCapsLockOn = capsOn
-        if capsOn {
+        let assignedRole: KeyboardInputRole? = resolvedSource.map { src in
+            settings.keyboardRole(
+                forDeviceID: src.deviceID,
+                vendorID: src.vendorID,
+                productID: src.productID,
+                connectedIDs: connectedIDs
+            )
+        }
+
+        // Macro keyboard handling runs BEFORE shortcut pass-through so modifier combos can trigger macros.
+        // Skip macro execution while editing inside Volley's own Preferences window.
+        if let src = resolvedSource,
+           assignedRole == .macro,
+           !SettingsWindowController.shared.isWindowKey {
+            if let macro = settings.matchingMacro(
+                forDeviceID: src.deviceID,
+                vendorID: src.vendorID,
+                productID: src.productID,
+                connectedIDs: connectedIDs,
+                keyCode: event.keyCode,
+                hidUsage: src.hidUsage,
+                modifiers: event.modifierFlags
+            ) {
+                lastActiveKeyboardDeviceID = src.deviceID
+                lastActiveKeyboardRole = .macro
+                if event.isARepeat {
+                    return true
+                }
+                return executeKeyboardMacro(macro, client: textClient)
+            }
+
+            // Unmapped keys on a macro keyboard do not start Chinese composition
+            clearChordTracking()
+            dismissAICompletion()
+            commitMarkedEnglishWordIfNeeded(client: textClient, recordForLearning: true)
             if let session {
-                flushPendingChordKey(session: session, client: textClient)
+                flushPendingLeadingSemicolon(session: session, client: textClient)
                 if session.isComposing {
                     handlePendingCompositionOnSwitchToEnglish(session: session, client: textClient)
                 }
             }
-            return handleCapsLockEnglishKeyDown(event, client: textClient)
-        }
-
-        if Self.manualEnglishMode {
+            lastActiveKeyboardDeviceID = src.deviceID
+            lastActiveKeyboardRole = .macro
             return false
         }
 
+        // Always pass through shortcuts with Command, Control, or Option
+        let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if !modifiers.intersection([.command, .control, .option]).isEmpty {
+            clearChordTracking()
+            dismissAICompletion()
+            commitMarkedEnglishWordIfNeeded(client: textClient, recordForLearning: false)
+            if let session {
+                flushPendingLeadingSemicolon(session: session, client: textClient)
+            }
+            return false
+        }
+
+        let capsOn = event.modifierFlags.contains(.capsLock)
+        lastCapsLockOn = capsOn
+
+        // Keyboard explicitly assigned to English input
+        if let src = resolvedSource, assignedRole == .english {
+            let switchedFromOtherKeyboard = (lastActiveKeyboardDeviceID != nil && lastActiveKeyboardDeviceID != src.deviceID && lastActiveKeyboardRole != .english)
+            lastActiveKeyboardDeviceID = src.deviceID
+            lastActiveKeyboardRole = .english
+
+            clearChordTracking()
+            dismissAICompletion()
+            if let session {
+                flushPendingLeadingSemicolon(session: session, client: textClient)
+                if session.isComposing {
+                    handlePendingCompositionOnSwitchToEnglish(session: session, client: textClient)
+                }
+            }
+            if switchedFromOtherKeyboard && settings.showModeHUD {
+                ModeIndicatorHUD.shared.show(modeText: "英", near: currentCursorRect(for: textClient))
+            }
+            return handleEnglishModeKeyDown(event, capsOn: capsOn, client: textClient)
+        }
+
+        // Switching from an English/Macro keyboard back to a Chinese-assigned keyboard automatically returns to Chinese
+        if let src = resolvedSource, assignedRole == .chinese {
+            let switchedFromOtherKeyboard = (lastActiveKeyboardDeviceID != nil && lastActiveKeyboardDeviceID != src.deviceID)
+            let previousRole = lastActiveKeyboardRole
+            lastActiveKeyboardDeviceID = src.deviceID
+            lastActiveKeyboardRole = .chinese
+
+            if switchedFromOtherKeyboard && (previousRole == .english || previousRole == .macro) {
+                Self.manualEnglishMode = false
+                commitMarkedEnglishWordIfNeeded(client: textClient, recordForLearning: true)
+                if !capsOn && settings.showModeHUD {
+                    ModeIndicatorHUD.shared.show(modeText: "中", near: currentCursorRect(for: textClient))
+                }
+            }
+        }
+
+        // Apple-style Caps Lock handling: when Caps Lock (.capsLock) is ON, type English directly.
+        if capsOn {
+            clearChordTracking()
+            dismissAICompletion()
+            if let session {
+                flushPendingLeadingSemicolon(session: session, client: textClient)
+                if session.isComposing {
+                    handlePendingCompositionOnSwitchToEnglish(session: session, client: textClient)
+                }
+            }
+            return handleEnglishModeKeyDown(event, capsOn: true, client: textClient)
+        }
+
+        if Self.manualEnglishMode {
+            dismissAICompletion()
+            return handleEnglishModeKeyDown(event, capsOn: false, client: textClient)
+        }
+
+        commitMarkedEnglishWordIfNeeded(client: textClient, recordForLearning: true)
         guard let session else {
             return false
         }
         syncSessionSettings(session)
         return handleChineseKeyDown(event, session: session, client: textClient)
+    }
+
+    private func commitActiveCompositionBeforeMacro(client: IMKTextInput) {
+        clearChordTracking()
+        dismissAICompletion()
+        commitMarkedEnglishWordIfNeeded(client: client, recordForLearning: true)
+
+        if let session {
+            flushPendingLeadingSemicolon(session: session, client: client)
+            if session.isComposing {
+                var committed = ""
+                while session.isComposing {
+                    let res = session.commitHighlightedCandidate()
+                    committed += res.committedText
+                    if !res.hasRemainingComposition {
+                        break
+                    }
+                }
+                if !committed.isEmpty {
+                    insertCommittedText(committed, client: client)
+                } else {
+                    clearMarkedText(client: client)
+                }
+                CandidatePanelController.shared.hide()
+            }
+        }
+    }
+
+    private func executeKeyboardMacro(_ macro: KeyboardMacro, client: IMKTextInput) -> Bool {
+        commitActiveCompositionBeforeMacro(client: client)
+        switch macro.actionType {
+        case .insertText:
+            _ = MacroExecutionManager.shared.execute(macro: macro) { [weak self] text in
+                self?.insertCommittedText(text, client: client)
+                self?.completionContextBuffer.append(text)
+            }
+        case .functionKey, .runScript:
+            _ = MacroExecutionManager.shared.execute(macro: macro)
+        }
+        return true
     }
 
     private func handleFlagsChanged(_ event: NSEvent, client: IMKTextInput) -> Bool {
@@ -293,8 +752,10 @@ final class VolleyInputController: IMKInputController {
             if capsOn != lastCapsLockOn {
                 lastCapsLockOn = capsOn
                 if capsOn {
+                    clearChordTracking()
+                    dismissAICompletion()
                     if let session {
-                        flushPendingChordKey(session: session, client: client)
+                        flushPendingLeadingSemicolon(session: session, client: client)
                         if session.isComposing {
                             handlePendingCompositionOnSwitchToEnglish(session: session, client: client)
                         }
@@ -305,6 +766,7 @@ final class VolleyInputController: IMKInputController {
                     }
                 } else {
                     Self.manualEnglishMode = false
+                    commitMarkedEnglishWordIfNeeded(client: client, recordForLearning: true)
                     if VolleySettings.shared.showModeHUD {
                         ModeIndicatorHUD.shared.show(modeText: "中", near: currentCursorRect(for: client))
                     }
@@ -337,19 +799,129 @@ final class VolleyInputController: IMKInputController {
         return false
     }
 
-    private func handleCapsLockEnglishKeyDown(_ event: NSEvent, client: IMKTextInput) -> Bool {
-        let behavior = VolleySettings.shared.capsLockBehavior
-        guard behavior == .switchToLowercaseEnglish else {
+    private func handleEnglishModeKeyDown(_ event: NSEvent, capsOn: Bool, client: IMKTextInput) -> Bool {
+        let settings = VolleySettings.shared
+        let keyCode = event.keyCode
+        let hasShift = event.modifierFlags.contains(.shift)
+        let shouldOverrideToLower = capsOn && (settings.capsLockBehavior == .switchToLowercaseEnglish)
+        let predictionActive = settings.enableEnglishPrediction && !IsSecureEventInputEnabled()
+
+        // If prediction was disabled while a marked word was still active, commit it cleanly first
+        if !predictionActive && englishWordIsMarked {
+            commitMarkedEnglishWordIfNeeded(client: client, recordForLearning: false)
+        }
+
+        // MARK: Active marked English word (hasMarkedText == true -> macOS guarantees Tab/Esc/Return/Backspace arrive here!)
+        if englishWordIsMarked {
+            switch keyCode {
+            case 48: // Tab -> accept highlighted prediction if visible; otherwise commit and pass Tab through
+                if !hasShift && !activeEnglishPredictions.isEmpty {
+                    acceptEnglishPrediction(at: highlightedEnglishIndex, client: client)
+                    return true
+                }
+                commitMarkedEnglishWordIfNeeded(client: client, recordForLearning: true)
+                return false
+
+            case 53: // Esc -> keep typed letters, remove underline, dismiss predictions
+                commitMarkedEnglishWordIfNeeded(client: client, recordForLearning: false)
+                return true
+
+            case 51: // Backspace -> delete last character from marked English word
+                if !englishWordBuffer.isEmpty {
+                    englishWordBuffer.removeLast()
+                }
+                if englishWordBuffer.isEmpty {
+                    dismissEnglishPredictions(clearBuffer: true)
+                    clearMarkedText(client: client)
+                } else {
+                    setMarkedText(englishWordBuffer, client: client)
+                    refreshEnglishPredictions(client: client)
+                }
+                return true
+
+            case 125: // Down Arrow -> next English prediction when bar is visible
+                if !activeEnglishPredictions.isEmpty {
+                    highlightedEnglishIndex = (highlightedEnglishIndex + 1) % activeEnglishPredictions.count
+                    showEnglishPredictionPanel(client: client)
+                    return true
+                }
+                commitMarkedEnglishWordIfNeeded(client: client, recordForLearning: false)
+                return false
+
+            case 126: // Up Arrow -> previous English prediction when bar is visible
+                if !activeEnglishPredictions.isEmpty {
+                    highlightedEnglishIndex = (highlightedEnglishIndex - 1 + activeEnglishPredictions.count) % activeEnglishPredictions.count
+                    showEnglishPredictionPanel(client: client)
+                    return true
+                }
+                commitMarkedEnglishWordIfNeeded(client: client, recordForLearning: false)
+                return false
+
+            case 49: // Space -> atomically commit word + space and learn word
+                recordCompletedEnglishWordIfEligible()
+                let committed = englishWordBuffer + " "
+                dismissEnglishPredictions(clearBuffer: true)
+                insertCommittedText(committed, client: client)
+                return true
+
+            case 36, 76: // Return / Enter -> commit word, learn it, and let app execute Return/submit
+                commitMarkedEnglishWordIfNeeded(client: client, recordForLearning: true)
+                return false
+
+            default:
+                break
+            }
+        }
+
+        // Check if this key produces a single ASCII letter
+        if let chars = event.characters, chars.count == 1, let ch = chars.first, ch.isASCII, ch.isLetter {
+            let outputChar: String
+            if shouldOverrideToLower {
+                outputChar = hasShift ? String(ch).uppercased() : String(ch).lowercased()
+            } else {
+                outputChar = String(ch)
+            }
+
+            if predictionActive {
+                if englishWordBuffer.count >= 28 {
+                    let committed = englishWordBuffer + outputChar
+                    dismissEnglishPredictions(clearBuffer: true)
+                    insertCommittedText(committed, client: client)
+                    return true
+                }
+                englishWordBuffer.append(outputChar)
+                englishWordIsMarked = true
+                setMarkedText(englishWordBuffer, client: client)
+                refreshEnglishPredictions(client: client)
+                return true
+            }
+
+            // Prediction OFF or password field: direct English typing without markedText
+            if shouldOverrideToLower {
+                insertCommittedText(outputChar, client: client)
+                return true
+            }
             return false
         }
 
-        guard let chars = event.characters, chars.count == 1, let ch = chars.first, ch.isASCII, ch.isLetter else {
+        // Non-letter key while an English word is marked
+        if englishWordIsMarked {
+            if isEnglishWordBoundaryKey(keyCode: keyCode, characters: event.characters) {
+                recordCompletedEnglishWordIfEligible()
+            }
+            if let chars = event.characters,
+               !chars.isEmpty,
+               chars.allSatisfy({ $0.isASCII && !$0.isNewline && ($0.asciiValue ?? 0) >= 32 && ($0.asciiValue ?? 0) < 127 }) {
+                let committed = englishWordBuffer + chars
+                dismissEnglishPredictions(clearBuffer: true)
+                insertCommittedText(committed, client: client)
+                return true
+            }
+            commitMarkedEnglishWordIfNeeded(client: client, recordForLearning: false)
             return false
         }
-        let hasShift = event.modifierFlags.contains(.shift)
-        let output = hasShift ? String(ch).uppercased() : String(ch).lowercased()
-        insertCommittedText(output, client: client)
-        return true
+
+        return false
     }
 
     private func handlePendingCompositionOnSwitchToEnglish(session: InputSession, client: IMKTextInput) {
@@ -374,8 +946,11 @@ final class VolleyInputController: IMKInputController {
     }
 
     private func toggleManualChineseEnglishMode(client: IMKTextInput?) {
+        clearChordTracking()
+        dismissAICompletion()
+        commitMarkedEnglishWordIfNeeded(client: client, recordForLearning: Self.manualEnglishMode)
         if !Self.manualEnglishMode, let session, let client {
-            flushPendingChordKey(session: session, client: client)
+            flushPendingLeadingSemicolon(session: session, client: client)
             if session.isComposing {
                 handlePendingCompositionOnSwitchToEnglish(session: session, client: client)
             }
@@ -405,119 +980,94 @@ final class VolleyInputController: IMKInputController {
             rawChars = String(remapped)
         }
 
-        // MARK: Chord (并击) Interception Layer (Shuangpin mode only)
-        if session.inputMode == .shuangpin, settings.enableChordInput {
-            let singleLowerChar: Character? = (!hasShift && chars.count == 1) ? chars.first : nil
+        let singleLowerChar: Character? = (!hasShift && chars.count == 1) ? chars.first : nil
 
-            if let pending = pendingChordKey {
-                // Ignore auto-repeat of the key currently waiting in chord buffer
-                if event.isARepeat, singleLowerChar == pending {
-                    return true
+        // MARK: Resolve Pending Leading `;` (when `;` landed slightly before an `ing`-compatible initial)
+        if hasPendingLeadingSemicolon {
+            if keyCode == 51 || keyCode == 53 {
+                clearPendingSemicolonState()
+                if session.isComposing {
+                    refreshCompositionUI(session: session, client: client)
+                } else {
+                    clearMarkedText(client: client)
                 }
-
-                // Backspace / Escape while a single chord key is pending cancels it cleanly
-                if keyCode == 51 || keyCode == 53 {
-                    clearPendingChord()
-                    if keyCode == 53, session.isComposing {
-                        session.clear()
-                        clearMarkedText(client: client)
-                        CandidatePanelController.shared.hide()
-                    }
-                    return true
-                }
-
-                // Second chord-eligible key arrived -> check if it completes a simultaneous chord!
-                if let k2 = singleLowerChar, isChordEligibleKey(k2, scheme: session.scheme) {
-                    let dtMs = (event.timestamp - pendingChordTimestamp) * 1000.0
-                    clearPendingChord()
-
-                    if k2 != pending && dtMs <= Double(settings.chordWindowMs) {
-                        // Guard against `;` followed quickly by an incompatible key (e.g. `；` then `g`)
-                        if pending == ";" || k2 == ";" {
-                            let validChord = !Shuangpin.decodeChord(
-                                pending,
-                                k2,
-                                scheme: session.scheme,
-                                allowAutoReorder: settings.enableChordAutoReorder
-                            ).isEmpty
-                            if !validChord {
-                                if pending == ";" {
-                                    // Flush `;` as Chinese semicolon, then start new chord with k2
-                                    if session.isComposing {
-                                        commitAllAndAppend(punctuation: "；", session: session, client: client)
-                                    } else {
-                                        insertCommittedText("；", client: client)
-                                    }
-                                    beginPendingChordKey(k2, timestamp: event.timestamp, session: session, client: client)
-                                    return true
-                                } else {
-                                    // `pending` is a letter that cannot combine with `;`: append letter, then commit + `；`
-                                    session.appendKey(pending)
-                                    commitAllAndAppend(punctuation: "；", session: session, client: client)
-                                    return true
-                                }
-                            }
-                        }
-
-                        // Valid simultaneous 2-key chord!
-                        let prioritizeByFreq = (dtMs <= Self.strictSimultaneousThresholdMs)
-                        session.appendChord(pending, k2, prioritizeByFrequency: prioritizeByFreq)
-                        refreshCompositionUI(session: session, client: client)
-                        return true
-                    } else {
-                        // Same key twice (e.g. `xx` -> xie) or exceeded chord window -> sequential handling
-                        if pending == ";" {
-                            if session.isComposing {
-                                commitAllAndAppend(punctuation: "；", session: session, client: client)
-                            } else {
-                                insertCommittedText("；", client: client)
-                            }
-                            if k2 == ";" {
-                                insertCommittedText("；", client: client)
-                            } else {
-                                beginPendingChordKey(k2, timestamp: event.timestamp, session: session, client: client)
-                            }
-                            return true
-                        } else {
-                            session.appendKey(pending)
-                            if k2 == ";" {
-                                if Shuangpin.canAcceptSemicolonAsFinal(currentRawInput: session.rawBuffer, scheme: session.scheme) {
-                                    session.appendKey(";")
-                                    refreshCompositionUI(session: session, client: client)
-                                } else {
-                                    commitAllAndAppend(punctuation: "；", session: session, client: client)
-                                }
-                            } else {
-                                session.appendKey(k2)
-                                refreshCompositionUI(session: session, client: client)
-                            }
-                            return true
-                        }
-                    }
-                }
-
-                // Any non-chord key (Space, Enter, 1-9, punctuation, arrows) -> flush pending key first!
-                flushPendingChordKey(session: session, client: client)
-            } else if session.isAtSyllableBoundary,
-                      !event.isARepeat,
-                      let k1 = singleLowerChar,
-                      isChordEligibleKey(k1, scheme: session.scheme) {
-                // Start of a new syllable: buffer k1 briefly to catch simultaneous 2nd key (并击)
-                beginPendingChordKey(k1, timestamp: event.timestamp, session: session, client: client)
                 return true
             }
+
+            let dtMs = (event.timestamp - pendingSemicolonTimestamp) * 1000.0
+            if session.inputMode == .shuangpin,
+               settings.enableChordInput,
+               settings.enableChordAutoReorder,
+               let k2 = singleLowerChar,
+               k2 >= "a" && k2 <= "z",
+               dtMs <= Double(settings.chordWindowMs),
+               !Shuangpin.decodeChord(";", k2, scheme: session.scheme, allowAutoReorder: true).isEmpty {
+                clearPendingSemicolonState()
+                let prioritizeByFreq = (dtMs <= Self.strictSimultaneousThresholdMs)
+                session.appendChord(";", k2, prioritizeByFrequency: prioritizeByFreq)
+                refreshCompositionUI(session: session, client: client)
+                return true
+            }
+
+            // Not a valid `; + initial` chord -> commit the pending `；` first, then continue normally
+            flushPendingLeadingSemicolon(session: session, client: client)
         }
 
         // MARK: Not Currently Composing
         if !session.isComposing {
-            if !hasShift, chars.count == 1, let ch = chars.first, ch >= "a" && ch <= "z" {
+            clearChordTracking()
+
+            // Handle active AI completion suggestion before normal idle keys
+            if let suggestion = activeCompletionText {
+                if !hasShift && keyCode == settings.llmAcceptKey.keyCode {
+                    dismissAICompletion()
+                    insertCommittedText(suggestion, client: client)
+                    completionContextBuffer.append(suggestion)
+                    return true
+                }
+                if keyCode == 53 { // Escape dismisses AI suggestion without side effects
+                    dismissAICompletion()
+                    return true
+                }
+            }
+            // Any other key immediately cancels pending/visible AI suggestion
+            dismissAICompletion()
+
+            // Track Backspace / Return in fallback context buffer
+            if keyCode == 51 {
+                completionContextBuffer.deleteLastCharacter()
+                return false
+            }
+            if keyCode == 36 || keyCode == 76 {
+                completionContextBuffer.clear()
+                return false
+            }
+
+            // Leading `;` in Shuangpin schemes with `;` = `ing`: synchronously show marked `；` to allow `{;, j}` chord
+            if session.inputMode == .shuangpin,
+               settings.enableChordInput,
+               settings.enableChordAutoReorder,
+               session.scheme.usesSemicolonFinal,
+               !hasShift,
+               chars == ";" {
+                beginPendingLeadingSemicolon(timestamp: event.timestamp, session: session, client: client)
+                return true
+            }
+
+            // Lowercase a-z starts composition SYNCHRONOUSLY (immediately sets markedText -> zero browser duplication!)
+            if let ch = singleLowerChar, ch >= "a" && ch <= "z" {
                 session.appendKey(ch)
+                if session.inputMode == .shuangpin && settings.enableChordInput && !event.isARepeat {
+                    lastChordCandidateKey = ch
+                    lastChordCandidateTimestamp = event.timestamp
+                }
                 refreshCompositionUI(session: session, client: client)
                 return true
             }
 
             if !chars.isEmpty, let mapped = punctuationMapper.map(chars) {
                 insertCommittedText(mapped, client: client)
+                recordCommitAndMaybeScheduleAI(mapped, client: client, triggerAI: true)
                 return true
             }
 
@@ -527,48 +1077,57 @@ final class VolleyInputController: IMKInputController {
         // MARK: Currently Composing
         switch keyCode {
         case 53: // Escape -> cancel composition
+            clearChordTracking()
             session.clear()
             clearMarkedText(client: client)
             CandidatePanelController.shared.hide()
             return true
 
         case 51: // Backspace -> delete last raw key or last chorded syllable
+            clearChordTracking()
             session.deleteBackward()
             refreshCompositionUI(session: session, client: client)
             return true
 
         case 36, 76: // Return / Keypad Enter -> commit raw ASCII letters
+            clearChordTracking()
             let result = session.commitRawBuffer()
             insertCommittedText(result.committedText, client: client)
             CandidatePanelController.shared.hide()
             return true
 
         case 49: // Space -> commit highlighted candidate
+            clearChordTracking()
             let result = session.commitHighlightedCandidate()
             applyCommitResult(result, session: session, client: client)
             return true
 
         case 123: // Left Arrow -> previous candidate
+            clearChordTracking()
             session.moveSelectionLeft()
             refreshCompositionUI(session: session, client: client)
             return true
 
         case 124: // Right Arrow -> next candidate
+            clearChordTracking()
             session.moveSelectionRight()
             refreshCompositionUI(session: session, client: client)
             return true
 
         case 126: // Up Arrow -> previous page
+            clearChordTracking()
             session.previousPage()
             refreshCompositionUI(session: session, client: client)
             return true
 
         case 125: // Down Arrow -> next page
+            clearChordTracking()
             session.nextPage()
             refreshCompositionUI(session: session, client: client)
             return true
 
         case 48: // Tab -> next/previous page
+            clearChordTracking()
             if hasShift {
                 session.previousPage()
             } else {
@@ -584,11 +1143,13 @@ final class VolleyInputController: IMKInputController {
         // Page navigation keys: - / = or [ / ]
         if !hasShift {
             if rawChars == "-" || rawChars == "[" {
+                clearChordTracking()
                 session.previousPage()
                 refreshCompositionUI(session: session, client: client)
                 return true
             }
             if rawChars == "=" || rawChars == "]" {
+                clearChordTracking()
                 session.nextPage()
                 refreshCompositionUI(session: session, client: client)
                 return true
@@ -597,6 +1158,7 @@ final class VolleyInputController: IMKInputController {
 
         // Number keys 1..9 select candidate on current page
         if !hasShift, chars.count == 1, let ch = chars.first, ch >= "1" && ch <= "9" {
+            clearChordTracking()
             let pageIdx = Int(ch.asciiValue! - Character("1").asciiValue!)
             if pageIdx < session.pageSize, let result = session.commitCandidate(atPageIndex: pageIdx) {
                 applyCommitResult(result, session: session, client: client)
@@ -605,34 +1167,90 @@ final class VolleyInputController: IMKInputController {
             return true
         }
 
-        // Semicolon `;`: contextual `ing` final in Shuangpin schemes that use `;`, else commit + `；`
+        // Semicolon `;` while composing
         if !hasShift, chars == ";" {
-            if session.inputMode == .shuangpin,
-               Shuangpin.canAcceptSemicolonAsFinal(currentRawInput: session.rawBuffer, scheme: session.scheme) {
-                session.appendKey(";")
-                refreshCompositionUI(session: session, client: client)
-                return true
-            } else {
-                commitAllAndAppend(punctuation: "；", session: session, client: client)
-                return true
+            if session.inputMode == .shuangpin {
+                // If we just typed a 1st key within chordWindowMs and it forms a valid `;` chord -> upgrade to chord!
+                if settings.enableChordInput,
+                   let first = lastChordCandidateKey,
+                   !session.isAtSyllableBoundary {
+                    let dtMs = (event.timestamp - lastChordCandidateTimestamp) * 1000.0
+                    clearChordTracking()
+                    if dtMs <= Double(settings.chordWindowMs),
+                       !Shuangpin.decodeChord(first, ";", scheme: session.scheme, allowAutoReorder: settings.enableChordAutoReorder).isEmpty {
+                        let prioritizeByFreq = (dtMs <= Self.strictSimultaneousThresholdMs)
+                        session.upgradeLastKeyToChord(";", prioritizeByFrequency: prioritizeByFreq)
+                        refreshCompositionUI(session: session, client: client)
+                        return true
+                    }
+                }
+                clearChordTracking()
+
+                if Shuangpin.canAcceptSemicolonAsFinal(currentRawInput: session.rawBuffer, scheme: session.scheme) {
+                    session.appendKey(";")
+                    refreshCompositionUI(session: session, client: client)
+                    return true
+                }
+
+                // At an even syllable boundary with chord auto-reorder ON: allow `{;, j}` chord (e.g. `bz` + `{;, j}` -> 北京)
+                if session.isAtSyllableBoundary,
+                   settings.enableChordInput,
+                   settings.enableChordAutoReorder,
+                   session.scheme.usesSemicolonFinal {
+                    beginPendingLeadingSemicolon(timestamp: event.timestamp, session: session, client: client)
+                    return true
+                }
             }
+            clearChordTracking()
+            commitAllAndAppend(punctuation: "；", session: session, client: client)
+            return true
         }
 
         // In Quanpin mode, apostrophe `'` acts as an explicit syllable separator (e.g. xi'an -> 西安)
         if session.inputMode == .quanpin, !hasShift, chars == "'" {
+            clearChordTracking()
             session.appendKey("'")
             refreshCompositionUI(session: session, client: client)
             return true
         }
 
-        // Lowercase a-z extends Shuangpin buffer
-        if !hasShift, chars.count == 1, let ch = chars.first, ch >= "a" && ch <= "z" {
+        // Lowercase a-z extends composing buffer (with synchronous chord upgrade in Shuangpin mode!)
+        if let ch = singleLowerChar, ch >= "a" && ch <= "z" {
+            if session.inputMode == .shuangpin && settings.enableChordInput {
+                if !session.isAtSyllableBoundary, let first = lastChordCandidateKey {
+                    let dtMs = (event.timestamp - lastChordCandidateTimestamp) * 1000.0
+                    clearChordTracking()
+                    if ch != first && dtMs <= Double(settings.chordWindowMs) {
+                        // Synchronous chord upgrade! (e.g. `s` + `v` within 55ms -> chord `{s, v}` -> `zhong`!)
+                        let prioritizeByFreq = (dtMs <= Self.strictSimultaneousThresholdMs)
+                        session.upgradeLastKeyToChord(ch, prioritizeByFrequency: prioritizeByFreq)
+                        refreshCompositionUI(session: session, client: client)
+                        return true
+                    }
+                    // Otherwise normal sequential 2nd key
+                    session.appendKey(ch)
+                    refreshCompositionUI(session: session, client: client)
+                    return true
+                } else if session.isAtSyllableBoundary {
+                    // Start of a new syllable: append synchronously and remember timestamp for potential chord!
+                    session.appendKey(ch)
+                    if !event.isARepeat {
+                        lastChordCandidateKey = ch
+                        lastChordCandidateTimestamp = event.timestamp
+                    }
+                    refreshCompositionUI(session: session, client: client)
+                    return true
+                }
+            }
+
+            clearChordTracking()
             session.appendKey(ch)
             refreshCompositionUI(session: session, client: client)
             return true
         }
 
         // Punctuation while composing -> commit top candidate(s) + Chinese punctuation
+        clearChordTracking()
         if !chars.isEmpty, let mapped = punctuationMapper.map(chars) {
             commitAllAndAppend(punctuation: mapped, session: session, client: client)
             return true
@@ -657,6 +1275,9 @@ final class VolleyInputController: IMKInputController {
             refreshCompositionUI(session: session, client: client)
         } else {
             CandidatePanelController.shared.hide()
+            if !result.committedText.isEmpty {
+                recordCommitAndMaybeScheduleAI(result.committedText, client: client, triggerAI: true)
+            }
         }
     }
 
@@ -672,9 +1293,11 @@ final class VolleyInputController: IMKInputController {
         committed += punctuation
         insertCommittedText(committed, client: client)
         CandidatePanelController.shared.hide()
+        recordCommitAndMaybeScheduleAI(committed, client: client, triggerAI: true)
     }
 
     private func refreshCompositionUI(session: InputSession, client: IMKTextInput) {
+        dismissAICompletion()
         guard session.isComposing else {
             clearMarkedText(client: client)
             CandidatePanelController.shared.hide()
@@ -699,6 +1322,7 @@ final class VolleyInputController: IMKInputController {
                       let result = session.commitCandidate(atPageIndex: pageIdx) else {
                     return
                 }
+                self.clearChordTracking()
                 self.applyCommitResult(result, session: session, client: activeClient)
             },
             onPreviousPage: { [weak self] in

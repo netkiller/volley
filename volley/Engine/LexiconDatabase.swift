@@ -23,6 +23,7 @@ public nonisolated final class LexiconDatabase: @unchecked Sendable {
 
     private var exactCache: [String: [LexiconEntry]] = [:]
     private var prefixCache: [String: [LexiconEntry]] = [:]
+    private var singleCharPinyinMap: [Character: String]? = nil
     private let maxCacheEntries = 2048
 
     public init?(path: String) {
@@ -94,6 +95,43 @@ public nonisolated final class LexiconDatabase: @unchecked Sendable {
         }
         prefixCache[cacheKey] = results
         return results
+    }
+
+    /// Resolves a pure-Hanzi word to canonical space-separated Volley pinyin using the built-in
+    /// single-character frequency table (used when importing plain-text wordlists without pinyin).
+    public func resolvePinyin(forHanziWord word: String) -> String? {
+        guard !word.isEmpty else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+
+        if singleCharPinyinMap == nil {
+            var map: [Character: String] = [:]
+            if let db {
+                var stmt: OpaquePointer?
+                let sql = "SELECT word, pinyin FROM entries WHERE syllable_count = 1 ORDER BY weight DESC;"
+                if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt {
+                    while sqlite3_step(stmt) == SQLITE_ROW {
+                        guard let wPtr = sqlite3_column_text(stmt, 0),
+                              let pPtr = sqlite3_column_text(stmt, 1) else { continue }
+                        let wStr = String(cString: wPtr)
+                        if wStr.count == 1, let ch = wStr.first, map[ch] == nil {
+                            map[ch] = String(cString: pPtr)
+                        }
+                    }
+                    sqlite3_finalize(stmt)
+                }
+            }
+            singleCharPinyinMap = map
+        }
+
+        guard let map = singleCharPinyinMap else { return nil }
+        var syllables: [String] = []
+        syllables.reserveCapacity(word.count)
+        for ch in word {
+            guard let py = map[ch] else { return nil }
+            syllables.append(py)
+        }
+        return syllables.joined(separator: " ")
     }
 
     private func runQuery(stmt: OpaquePointer?, key: String, limit: Int) -> [LexiconEntry] {

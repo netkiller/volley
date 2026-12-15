@@ -5,19 +5,23 @@
 //  Unit tests for Microsoft Shuangpin parsing, candidate ranking, Viterbi composition, and InputSession.
 //
 
+import AppKit
 import Foundation
 import Testing
 @testable import volley
 
 struct volleyTests {
 
-    private func loadCandidateEngine() throws -> CandidateEngine {
+    private func loadLexiconDatabase() throws -> LexiconDatabase {
         let bundle = Bundle.main
         let url = bundle.url(forResource: "volley_dict", withExtension: "sqlite")
             ?? bundle.url(forResource: "volley_dict", withExtension: "sqlite", subdirectory: "Resources")
         let dbURL = try #require(url, "volley_dict.sqlite must be bundled in volley.app")
-        let db = try #require(LexiconDatabase(path: dbURL.path), "LexiconDatabase should open successfully")
-        return CandidateEngine(database: db)
+        return try #require(LexiconDatabase(path: dbURL.path), "LexiconDatabase should open successfully")
+    }
+
+    private func loadCandidateEngine() throws -> CandidateEngine {
+        return CandidateEngine(database: try loadLexiconDatabase())
     }
 
     @Test func testMicrosoftSchemeSingleSyllables() {
@@ -338,5 +342,459 @@ struct volleyTests {
         #expect(PinyinKeyboardLayout.qwerty.character(forKeyCode: 3) == "f")
         #expect(PinyinKeyboardLayout.dvorak.character(forKeyCode: 3) == "u")
         #expect(PinyinKeyboardLayout.colemakDH.character(forKeyCode: 3) == "t")
+    }
+
+    @Test func testLLMModelCatalogAndCompletionEngine() throws {
+        // 1. Verify all 4 preset models produce valid mirror & official URLs
+        #expect(LLMModelCatalog.presets.count == 4)
+        for preset in LLMModelCatalog.presets {
+            let msURL = LLMModelCatalog.downloadURL(for: preset, mirror: .modelScope)
+            let mirrorURL = LLMModelCatalog.downloadURL(for: preset, mirror: .hfMirror)
+            let officialURL = LLMModelCatalog.downloadURL(for: preset, mirror: .huggingFace)
+            #expect(msURL.host == (preset.modelScopeRepoID != nil ? "modelscope.cn" : "hf-mirror.com"))
+            #expect(mirrorURL.host == "hf-mirror.com")
+            #expect(officialURL.host == "huggingface.co")
+            #expect(mirrorURL.path.hasSuffix(preset.fileName))
+            #expect(LLMModelCatalog.downloadCandidateURLs(for: preset, primaryMirror: .modelScope).count >= 2)
+        }
+
+        // 2. Context extraction requires >= 2 Han chars and isolates current line
+        #expect(CompletionEngine.extractUsableContext(from: "") == nil)
+        #expect(CompletionEngine.extractUsableContext(from: "好") == nil)
+        #expect(CompletionEngine.extractUsableContext(from: "12345") == nil)
+        #expect(CompletionEngine.extractUsableContext(from: "第一行\n今天下午的会议") == "今天下午的会议")
+
+        // 3. Output sanitization: strips <think>, stops at newline, strips echoed tail, stops at sentence end
+        let s1 = CompletionEngine.sanitize(
+            rawOutput: "<think>思考中</think>将于三点在会议室召开。请大家准时参加。\n第二行",
+            context: "今天下午的会议",
+            maxChars: 12
+        )
+        #expect(s1 == "将于三点在会议室召开。")
+
+        // Strips echoed context suffix ("会议")
+        let s2 = CompletionEngine.sanitize(
+            rawOutput: "会议将于三点开始，请准时到场。",
+            context: "今天下午的会议",
+            maxChars: 12
+        )
+        #expect(s2 == "将于三点开始，")
+
+        // Rejects degenerate repetition and punctuation-only output
+        #expect(CompletionEngine.sanitize(rawOutput: "的的的的的", context: "你好", maxChars: 12) == nil)
+        #expect(CompletionEngine.sanitize(rawOutput: "。。。", context: "你好", maxChars: 12) == nil)
+
+        // 4. Context ring buffer tracks commits, backspace, and newline reset
+        let buffer = CompletionContextBuffer(capacity: 32)
+        buffer.append("你好")
+        buffer.append("世界")
+        #expect(buffer.text == "你好世界")
+        buffer.deleteLastCharacter()
+        #expect(buffer.text == "你好世")
+        buffer.append("\n新段落")
+        #expect(buffer.text == "新段落")
+    }
+
+    @Test func testDomainLexiconParserAndCandidateBoosting() throws {
+        let db = try loadLexiconDatabase()
+
+        // 1. Multi-format parser: Rime .dict.yaml + reversed pinyin\tword + unspaced pinyin + pure Hanzi auto-pinyin
+        let rimeYAML = """
+        ---
+        name: custom_demo
+        version: "1.0"
+        ...
+        # comment line
+        情绪价值\tqing xu jia zhi\t100000
+        tou chan bi\t投产比\t90000
+        核磁共振\thecigongzhen\t80000
+        量子计算
+        """
+        let parsed = LexiconFileParser.parse(
+            content: rimeYAML,
+            isYAMLHint: true,
+            pinyinResolver: { db.resolvePinyin(forHanziWord: $0) }
+        )
+        #expect(parsed.count == 4)
+        #expect(parsed.contains(where: { $0.word == "情绪价值" && $0.pinyin == "qing xu jia zhi" }))
+        #expect(parsed.contains(where: { $0.word == "投产比" && $0.pinyin == "tou chan bi" }))
+        #expect(parsed.contains(where: { $0.word == "核磁共振" && $0.pinyin == "he ci gong zhen" }))
+        #expect(parsed.contains(where: { $0.word == "量子计算" && $0.pinyin == "liang zi ji suan" }))
+
+        // 2. Domain index boosts domain terms to #1 in CandidateEngine and clears immediately when disabled
+        let domainIndex = DomainLexiconIndex()
+        domainIndex.replaceAll(with: parsed)
+        let engine = CandidateEngine(database: db, userDatabase: nil, domainIndex: domainIndex)
+
+        let boosted = engine.candidates(forQuanpin: "touchangbi").candidates
+        _ = boosted
+        let tcb = engine.candidates(forQuanpin: "touchanbi").candidates
+        #expect(tcb.first?.text == "投产比")
+        let qxjz = engine.candidates(forQuanpin: "qingxujiazhi").candidates
+        #expect(qxjz.first?.text == "情绪价值")
+
+        // Instant unload when toggled OFF
+        domainIndex.replaceAll(with: [])
+        #expect(domainIndex.entryCount == 0)
+    }
+
+    @Test func testEnglishWordPredictionAndCasing() throws {
+        let predictor = try #require(EnglishWordPredictor(bundle: Bundle.main))
+        #expect(predictor.totalWordCount > 10_000)
+
+        // Lowercase frequency-ranked predictions
+        let th = predictor.predictions(forPrefix: "th", limit: 5)
+        #expect(th.first?.word == "the")
+        #expect(th.first?.completionSuffix == "e")
+
+        // Title-case preservation
+        let impl = predictor.predictions(forPrefix: "Impl", limit: 5)
+        #expect(impl.contains(where: { $0.word == "Implement" && $0.completionSuffix == "ement" }))
+
+        // ALL-CAPS preservation
+        let upper = predictor.predictions(forPrefix: "KUBER", limit: 5)
+        #expect(upper.first?.word == "KUBERNETES")
+        #expect(upper.first?.completionSuffix == "NETES")
+
+        // Single character or non-letter returns empty
+        #expect(predictor.predictions(forPrefix: "t").isEmpty)
+        #expect(predictor.predictions(forPrefix: "v2").isEmpty)
+
+        // Dynamic frequency adjustment & out-of-vocabulary new word learning (promoted at >= 2 inputs)
+        let tempFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("volley-en-test-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tempFile) }
+
+        let content = "the\nthink\nthing\nimplore\nimplement\nimplementation\n"
+        let learned = EnglishWordPredictor(wordListContent: content, userStorageURL: tempFile)
+
+        // Known word frequency promotion ("implore" overtakes "implement")
+        #expect(learned.predictions(forPrefix: "imp").first?.word == "implore")
+        learned.recordWordCommit("implement")
+        #expect(learned.predictions(forPrefix: "imp").first?.word == "implement")
+
+        // Unknown word "netkiller": 1st input does not pollute predictions; 2nd input promotes it!
+        learned.recordWordCommit("netkiller")
+        #expect(learned.predictions(forPrefix: "netk").isEmpty)
+        learned.recordWordCommit("netkiller")
+        #expect(learned.predictions(forPrefix: "netk").first?.word == "netkiller")
+        #expect(learned.predictions(forPrefix: "netk").first?.completionSuffix == "iller")
+
+        // Mixed-case custom word preservation ("MacBook")
+        learned.recordWordCommit("MacBook")
+        learned.recordWordCommit("MacBook")
+        #expect(learned.predictions(forPrefix: "Mac").first?.word == "MacBook")
+        #expect(learned.predictions(forPrefix: "Mac").first?.completionSuffix == "Book")
+    }
+
+    @Test func testHIDKeyMappingAndFormatting() {
+        // Letters, digits, function keys, keypad, and PC PrtSc/ScrLk/Pause
+        #expect(HIDKeyMapping.macKeyCode(forHIDUsage: 0x04) == 0)   // A
+        #expect(HIDKeyMapping.macKeyCode(forHIDUsage: 0x1E) == 18)  // 1
+        #expect(HIDKeyMapping.macKeyCode(forHIDUsage: 0x3A) == 122) // F1
+        #expect(HIDKeyMapping.macKeyCode(forHIDUsage: 0x59) == 83)  // Keypad 1
+        #expect(HIDKeyMapping.macKeyCode(forHIDUsage: 0x46) == 105) // PrtSc -> F13
+        #expect(HIDKeyMapping.macKeyCode(forHIDUsage: 0x47) == 107) // ScrLk -> F14
+        #expect(HIDKeyMapping.macKeyCode(forHIDUsage: 0x48) == 113) // Pause -> F15
+        #expect(HIDKeyMapping.formatShortcut(keyCode: 107, modifiers: [], hidUsage: 0x47) == "ScrLk")
+        #expect(HIDKeyMapping.formatShortcut(keyCode: 113, modifiers: [], hidUsage: 0x48) == "Pause")
+
+        #expect(HIDKeyMapping.hidUsage(forMacKeyCode: 0) == 0x04)
+        #expect(HIDKeyMapping.hidUsage(forMacKeyCode: 122) == 0x3A)
+
+        // Modifier detection
+        #expect(HIDKeyMapping.isModifierHIDUsage(0xE0))
+        #expect(HIDKeyMapping.isModifierHIDUsage(0xE7))
+        #expect(!HIDKeyMapping.isModifierHIDUsage(0x04))
+        #expect(HIDKeyMapping.isModifierKeyCode(56)) // Shift
+        #expect(!HIDKeyMapping.isModifierKeyCode(0)) // A
+
+        // Display names
+        #expect(HIDKeyMapping.formatShortcut(keyCode: 122, modifiers: []) == "F1")
+        #expect(HIDKeyMapping.formatShortcut(keyCode: 83, modifiers: []) == "小键盘 1")
+        #expect(HIDKeyMapping.formatShortcut(keyCode: 0, modifiers: [.shift]) == "⇧A")
+        #expect(HIDKeyMapping.formatShortcut(keyCode: 18, modifiers: [.control, .option]) == "⌃⌥1")
+    }
+
+    @Test func testKeyboardDeviceFilteringDeduplicationAndMacros() throws {
+        // 1. Device filtering: accepts real keyboards/keypads, ignores mice & non-keyboard usage pages
+        let builtIn = KeyboardDeviceManager.buildFilteredDeviceInfo(
+            primaryUsagePage: 1,
+            primaryUsage: 6,
+            product: "Apple Internal Keyboard / Trackpad",
+            manufacturer: "Apple Inc.",
+            vendorID: 0x05AC,
+            productID: 0x0342,
+            locationID: 0x100,
+            serial: "",
+            transport: "SPI",
+            isBuiltIn: true
+        )
+        #expect(builtIn != nil)
+        #expect(builtIn?.isBuiltIn == true)
+
+        let mouse = KeyboardDeviceManager.buildFilteredDeviceInfo(
+            primaryUsagePage: 1,
+            primaryUsage: 2,
+            product: "Magic Mouse",
+            manufacturer: "Apple Inc.",
+            vendorID: 0x05AC,
+            productID: 0x030D,
+            locationID: 0x200,
+            serial: "",
+            transport: "Bluetooth",
+            isBuiltIn: false
+        )
+        #expect(mouse == nil)
+
+        // 2. Deduplication of multi-interface keyboard + numbering of two identical keyboards on different USB ports
+        let kbdA1 = try #require(KeyboardDeviceManager.buildFilteredDeviceInfo(
+            primaryUsagePage: 1, primaryUsage: 6,
+            product: "Keychron Q1", manufacturer: "Keychron",
+            vendorID: 0x3434, productID: 0x0101, locationID: 0x01100000,
+            serial: "", transport: "USB", isBuiltIn: false
+        ))
+        let kbdA1SecondInterface = try #require(KeyboardDeviceManager.buildFilteredDeviceInfo(
+            primaryUsagePage: 1, primaryUsage: 6,
+            product: "Keychron Q1", manufacturer: "",
+            vendorID: 0x3434, productID: 0x0101, locationID: 0x01100000,
+            serial: "", transport: "USB", isBuiltIn: false
+        ))
+        let kbdA2 = try #require(KeyboardDeviceManager.buildFilteredDeviceInfo(
+            primaryUsagePage: 1, primaryUsage: 6,
+            product: "Keychron Q1", manufacturer: "Keychron",
+            vendorID: 0x3434, productID: 0x0101, locationID: 0x02200000,
+            serial: "", transport: "USB", isBuiltIn: false
+        ))
+
+        let normalized = KeyboardDeviceManager.deduplicateAndNormalize([kbdA1, kbdA1SecondInterface, kbdA2, builtIn!])
+        #expect(normalized.count == 3) // builtIn + 2 distinct physical Keychron Q1 keyboards
+        #expect(normalized[0].isBuiltIn == true)
+        #expect(normalized[1].displayName == "Keychron Q1 #1")
+        #expect(normalized[2].displayName == "Keychron Q1 #2")
+        #expect(normalized[1].id != normalized[2].id)
+
+        // 3. Settings persistence: roles & macros across reload
+        let suiteName = "volley.keyboard.test.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = VolleySettings(defaults: defaults)
+        #expect(settings.keyboardRole(for: builtIn!) == .chinese) // default
+
+        settings.setKeyboardRole(.english, for: builtIn!)
+        settings.setKeyboardRole(.macro, for: kbdA1)
+
+        let macro1 = KeyboardMacro(
+            keyCode: 122, // F1
+            hidUsage: 0x3A,
+            modifierRawValue: 0,
+            keyDisplayName: "F1",
+            outputText: "您好，请问有什么可以帮您？"
+        )
+        settings.addOrUpdateMacro(macro1, for: kbdA1)
+
+        // Same key updates output text rather than creating duplicate entries
+        let macro1Updated = KeyboardMacro(
+            keyCode: 122,
+            hidUsage: 0x3A,
+            modifierRawValue: 0,
+            keyDisplayName: "F1",
+            outputText: "欢迎使用 Volley 速录！"
+        )
+        settings.addOrUpdateMacro(macro1Updated, for: kbdA1)
+
+        let macro2 = KeyboardMacro(
+            keyCode: 0, // A with Shift
+            hidUsage: 0x04,
+            modifierRawValue: HIDKeyMapping.normalizedModifierRawValue([.shift]),
+            keyDisplayName: "⇧A",
+            outputText: "netkiller@me.com"
+        )
+        settings.addOrUpdateMacro(macro2, for: kbdA1)
+
+        // Reload from UserDefaults to verify persistence
+        let reloaded = VolleySettings(defaults: defaults)
+        #expect(reloaded.keyboardRole(for: builtIn!) == .english)
+        #expect(reloaded.keyboardRole(for: kbdA1) == .macro)
+        #expect(reloaded.macros(forDeviceID: kbdA1.id).count == 2)
+
+        // Macro matching
+        let hit1 = reloaded.matchingMacro(
+            forDeviceID: kbdA1.id,
+            vendorID: kbdA1.vendorID,
+            productID: kbdA1.productID,
+            keyCode: 122,
+            hidUsage: 0x3A,
+            modifiers: []
+        )
+        #expect(hit1?.outputText == "欢迎使用 Volley 速录！")
+
+        // Modifier mismatch must not trigger
+        let missMod = reloaded.matchingMacro(
+            forDeviceID: kbdA1.id,
+            vendorID: kbdA1.vendorID,
+            productID: kbdA1.productID,
+            keyCode: 0,
+            hidUsage: 0x04,
+            modifiers: []
+        )
+        #expect(missMod == nil)
+
+        let hit2 = reloaded.matchingMacro(
+            forDeviceID: kbdA1.id,
+            vendorID: kbdA1.vendorID,
+            productID: kbdA1.productID,
+            keyCode: 0,
+            hidUsage: 0x04,
+            modifiers: [.shift]
+        )
+        #expect(hit2?.outputText == "netkiller@me.com")
+
+        // Moving the same keyboard to another USB port (new locationID) still resolves via unique VID:PID fallback
+        let hitMovedPort = reloaded.matchingMacro(
+            forDeviceID: "3434:0101:loc:09990000",
+            vendorID: 0x3434,
+            productID: 0x0101,
+            connectedIDs: ["3434:0101:loc:09990000"],
+            keyCode: 122,
+            hidUsage: 0x3A,
+            modifiers: []
+        )
+        #expect(hitMovedPort?.outputText == "欢迎使用 Volley 速录！")
+
+        // Delete macro
+        reloaded.deleteMacro(id: hit1!.id, for: kbdA1)
+        #expect(reloaded.macros(forDeviceID: kbdA1.id).count == 1)
+    }
+
+    @Test func testControlKeyIconTokensAndMacroActionEvents() throws {
+        // 1. Control/modifier keys render with SF Symbol icon tokens
+        let cmdOTokens = HIDKeyMapping.shortcutTokens(
+            keyCode: 31, // kVK_ANSI_O
+            modifierRawValue: HIDKeyMapping.normalizedModifierRawValue([.command])
+        )
+        #expect(cmdOTokens.count == 2)
+        #expect(cmdOTokens[0].sfSymbol == "command")
+        #expect(cmdOTokens[1].sfSymbol == nil)
+        #expect(cmdOTokens[1].label == "O")
+
+        let ctrlOptShiftTokens = HIDKeyMapping.shortcutTokens(
+            keyCode: 36, // Return
+            modifierRawValue: HIDKeyMapping.normalizedModifierRawValue([.control, .option, .shift])
+        )
+        #expect(ctrlOptShiftTokens.map(\.sfSymbol) == ["control", "option", "shift", "return"])
+
+        let standaloneOption = HIDKeyMapping.shortcutTokens(keyCode: 58, modifierRawValue: 0) // kVK_Option
+        #expect(standaloneOption.count == 1)
+        #expect(standaloneOption[0].sfSymbol == "option")
+
+        // 2. All three macro event types (输入文本, 功能键, 运行脚本) persist & match cleanly
+        let suiteName = "volley.macro.events.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let kbd = try #require(KeyboardDeviceManager.buildFilteredDeviceInfo(
+            primaryUsagePage: 1, primaryUsage: 6,
+            product: "Macro Pad", manufacturer: "Volley",
+            vendorID: 0x1234, productID: 0x5678, locationID: 0x1000,
+            serial: "MP001", transport: "USB", isBuiltIn: false
+        ))
+
+        let settings = VolleySettings(defaults: defaults)
+        settings.setKeyboardRole(.macro, for: kbd)
+
+        let tempOutputURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("volley-macro-script-\(UUID().uuidString).txt")
+        defer { try? FileManager.default.removeItem(at: tempOutputURL) }
+        let scriptCmd = "echo hello > \(tempOutputURL.path)"
+
+        let scriptMacro = KeyboardMacro(
+            keyCode: 31, // O
+            hidUsage: 0x12,
+            modifierRawValue: HIDKeyMapping.normalizedModifierRawValue([.command]),
+            keyDisplayName: "⌘O",
+            actionType: .runScript,
+            scriptCommand: scriptCmd
+        )
+        let fnMacro = KeyboardMacro(
+            keyCode: 122, // F1
+            hidUsage: 0x3A,
+            modifierRawValue: 0,
+            keyDisplayName: "F1",
+            actionType: .functionKey,
+            functionKeyID: MacroFunctionKey.volumeUp.rawValue
+        )
+        settings.addOrUpdateMacro(scriptMacro, for: kbd)
+        settings.addOrUpdateMacro(fnMacro, for: kbd)
+
+        let reloaded = VolleySettings(defaults: defaults)
+        let matchedScript = try #require(reloaded.matchingMacro(
+            forDeviceID: kbd.id,
+            vendorID: kbd.vendorID,
+            productID: kbd.productID,
+            keyCode: 31,
+            hidUsage: 0x12,
+            modifiers: [.command]
+        ))
+        #expect(matchedScript.actionType == .runScript)
+        #expect(matchedScript.scriptCommand == scriptCmd)
+
+        let matchedFn = try #require(reloaded.matchingMacro(
+            forDeviceID: kbd.id,
+            vendorID: kbd.vendorID,
+            productID: kbd.productID,
+            keyCode: 122,
+            hidUsage: 0x3A,
+            modifiers: []
+        ))
+        #expect(matchedFn.actionType == .functionKey)
+        #expect(matchedFn.resolvedFunctionKey == .volumeUp)
+
+        // 3. Execute the shell script macro and verify the generated file content
+        let execResult = MacroExecutionManager.runZshScriptSynchronously(matchedScript.scriptCommand)
+        #expect(execResult.exitCode == 0)
+        let generatedText = try String(contentsOf: tempOutputURL, encoding: .utf8)
+        #expect(generatedText.trimmingCharacters(in: .whitespacesAndNewlines) == "hello")
+
+        // 4. Multi-interface NKRO gaming keyboard (e.g. Sino Wealth 258A:002A "Gaming KB")
+        // whose active NKRO interface reports primary=(1,128) with (1,6) in DeviceUsagePairs
+        let nkroInterface = KeyboardDeviceManager.buildFilteredDeviceInfo(
+            primaryUsagePage: 1,
+            primaryUsage: 128,
+            usagePairs: [
+                ["DeviceUsagePage": 1, "DeviceUsage": 128],
+                ["DeviceUsagePage": 12, "DeviceUsage": 1],
+                ["DeviceUsagePage": 1, "DeviceUsage": 6],
+                ["DeviceUsagePage": 1, "DeviceUsage": 2],
+            ],
+            product: "Gaming KB",
+            manufacturer: "",
+            vendorID: 0x258A,
+            productID: 0x002A,
+            locationID: 0x00140000,
+            serial: "",
+            transport: "USB",
+            isBuiltIn: false
+        )
+        let bootInterface = KeyboardDeviceManager.buildFilteredDeviceInfo(
+            primaryUsagePage: 1,
+            primaryUsage: 6,
+            usagePairs: [["DeviceUsagePage": 1, "DeviceUsage": 6]],
+            product: "Gaming KB",
+            manufacturer: "",
+            vendorID: 0x258A,
+            productID: 0x002A,
+            locationID: 0x00140000,
+            serial: "",
+            transport: "USB",
+            isBuiltIn: false
+        )
+        let unwrappedNKRO = try #require(nkroInterface)
+        let unwrappedBoot = try #require(bootInterface)
+        #expect(unwrappedNKRO.id == "258A:002A:loc:00140000")
+        #expect(unwrappedNKRO.id == unwrappedBoot.id)
+        let deduped = KeyboardDeviceManager.deduplicateAndNormalize([unwrappedNKRO, unwrappedBoot])
+        #expect(deduped.count == 1)
     }
 }

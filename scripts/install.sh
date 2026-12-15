@@ -7,14 +7,27 @@ INSTALL_DIR="$HOME/Library/Input Methods"
 TARGET_APP="$INSTALL_DIR/volley.app"
 
 echo "==> Building Volley (Release)..."
-xcodebuild \
-  -project "$ROOT_DIR/volley.xcodeproj" \
-  -scheme volley \
-  -configuration Release \
-  -derivedDataPath "$BUILD_DIR" \
-  CODE_SIGN_IDENTITY="-" \
-  CODE_SIGNING_REQUIRED=NO \
-  build
+# Prefer a real Apple Development / Developer ID signing identity so macOS TCC
+# (Input Monitoring & Accessibility) stays bound by Team ID instead of changing cdhash on every rebuild.
+if security find-identity -v -p codesigning 2>/dev/null | grep -q "Apple Development"; then
+  echo "==> Using Xcode Automatic Signing (preserves TCC Input Monitoring & Accessibility permissions)"
+  xcodebuild \
+    -project "$ROOT_DIR/volley.xcodeproj" \
+    -scheme volley \
+    -configuration Release \
+    -derivedDataPath "$BUILD_DIR" \
+    build
+else
+  echo "==> No Apple Development certificate found; falling back to ad-hoc signing (-)"
+  xcodebuild \
+    -project "$ROOT_DIR/volley.xcodeproj" \
+    -scheme volley \
+    -configuration Release \
+    -derivedDataPath "$BUILD_DIR" \
+    CODE_SIGN_IDENTITY="-" \
+    CODE_SIGNING_REQUIRED=NO \
+    build
+fi
 
 BUILT_APP="$BUILD_DIR/Build/Products/Release/volley.app"
 if [ ! -d "$BUILT_APP" ]; then
@@ -30,6 +43,9 @@ cp -R "$BUILT_APP" "$TARGET_APP"
 
 echo "==> Registering and enabling Volley Input Method..."
 swift "$ROOT_DIR/scripts/register_ime.swift" "$TARGET_APP"
+
+echo "==> Disabling macOS Caps Lock ABC switch so Caps Lock stays inside Volley..."
+defaults write -g TISRomanSwitchState -int 0 || true
 
 echo "==> Refreshing macOS Input Menu icon cache..."
 killall TextInputMenuAgent 2>/dev/null || true

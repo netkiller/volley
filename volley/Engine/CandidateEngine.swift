@@ -34,14 +34,20 @@ public nonisolated struct Candidate: Equatable, Sendable {
 public nonisolated final class CandidateEngine: @unchecked Sendable {
     private let db: LexiconDatabase
     public let userDatabase: UserLexiconDatabase?
+    public let domainIndex: DomainLexiconIndex?
 
     // Corpus log-normalizers calibrated to rime-ice 8105 (~2.5e9) and base (~5e7) weight scales.
     private let logCorpusSingle: Double = log(2_500_000_000.0)
     private let logCorpusMulti: Double = log(50_000_000.0)
 
-    public init(database: LexiconDatabase, userDatabase: UserLexiconDatabase? = nil) {
+    public init(
+        database: LexiconDatabase,
+        userDatabase: UserLexiconDatabase? = nil,
+        domainIndex: DomainLexiconIndex? = nil
+    ) {
         self.db = database
         self.userDatabase = userDatabase
+        self.domainIndex = domainIndex
     }
 
     public func recordCommit(
@@ -174,19 +180,27 @@ public nonisolated final class CandidateEngine: @unchecked Sendable {
 
             if let trailingInit = parse.trailingPartialInitial {
                 var userStemPool: [UserLexiconEntry] = []
+                var domainStemPool: [LexiconEntry] = []
                 var sysStemPool: [LexiconEntry] = []
                 for seq in prefixSequences {
                     let stem = seq + " " + trailingInit
                     if let u = activeUserDB?.prefixStemMatches(forStem: stem, limit: 10, now: now) {
                         userStemPool.append(contentsOf: u.filter { $0.syllableCount == targetSyllableCount })
                     }
+                    if let d = domainIndex?.prefixStemMatches(forStem: stem, limit: 10) {
+                        domainStemPool.append(contentsOf: d.filter { $0.syllableCount == targetSyllableCount })
+                    }
                     let s = db.prefixStemMatches(forStem: stem, limit: 20)
                     sysStemPool.append(contentsOf: s.filter { $0.syllableCount == targetSyllableCount })
                 }
                 userStemPool.sort { $0.effectiveScore(now: now) > $1.effectiveScore(now: now) }
+                domainStemPool.sort { $0.weight > $1.weight }
                 sysStemPool.sort { $0.weight > $1.weight }
 
                 for entry in userStemPool {
+                    appendUnique(Candidate(text: entry.word, pinyin: entry.pinyin, consumedKeyCount: totalRawLen))
+                }
+                for entry in domainStemPool {
                     appendUnique(Candidate(text: entry.word, pinyin: entry.pinyin, consumedKeyCount: totalRawLen))
                 }
                 for entry in sysStemPool {
@@ -211,6 +225,7 @@ public nonisolated final class CandidateEngine: @unchecked Sendable {
             } else if let trailingPrefix = parse.trailingPartialPrefix {
                 let matchingSyls = Quanpin.matchingSyllables(forPrefix: trailingPrefix).prefix(8)
                 var userPool: [UserLexiconEntry] = []
+                var domainPool: [LexiconEntry] = []
                 var sysPool: [LexiconEntry] = []
                 for seq in prefixSequences.prefix(4) {
                     for syl in matchingSyls {
@@ -218,12 +233,19 @@ public nonisolated final class CandidateEngine: @unchecked Sendable {
                         if let u = activeUserDB?.exactMatches(forPinyin: fullKey, limit: 6, now: now) {
                             userPool.append(contentsOf: u)
                         }
+                        if let d = domainIndex?.exactMatches(forPinyin: fullKey, limit: 6) {
+                            domainPool.append(contentsOf: d)
+                        }
                         sysPool.append(contentsOf: db.exactMatches(forPinyin: fullKey, limit: 10))
                     }
                 }
                 userPool.sort { $0.effectiveScore(now: now) > $1.effectiveScore(now: now) }
+                domainPool.sort { $0.weight > $1.weight }
                 sysPool.sort { $0.weight > $1.weight }
                 for entry in userPool {
+                    appendUnique(Candidate(text: entry.word, pinyin: entry.pinyin, consumedKeyCount: totalRawLen))
+                }
+                for entry in domainPool {
                     appendUnique(Candidate(text: entry.word, pinyin: entry.pinyin, consumedKeyCount: totalRawLen))
                 }
                 for entry in sysPool {
@@ -237,19 +259,27 @@ public nonisolated final class CandidateEngine: @unchecked Sendable {
             let allSequences = pinyinSequences(for: validPrefixSyllables, maxSequences: 16)
 
             if hasChordAmbiguity {
-                // Evaluate ALL chord permutations and rank by user memory first, then corpus weight!
+                // Evaluate ALL chord permutations and rank by user memory, then enabled domains, then corpus weight!
                 var userPool: [UserLexiconEntry] = []
+                var domainPool: [LexiconEntry] = []
                 var sysPool: [LexiconEntry] = []
                 for seq in allSequences {
                     if let u = activeUserDB?.exactMatches(forPinyin: seq, limit: 10, now: now) {
                         userPool.append(contentsOf: u)
                     }
+                    if let d = domainIndex?.exactMatches(forPinyin: seq, limit: 10) {
+                        domainPool.append(contentsOf: d)
+                    }
                     sysPool.append(contentsOf: db.exactMatches(forPinyin: seq, limit: 20))
                 }
                 userPool.sort { $0.effectiveScore(now: now) > $1.effectiveScore(now: now) }
+                domainPool.sort { $0.weight > $1.weight }
                 sysPool.sort { $0.weight > $1.weight }
 
                 for entry in userPool {
+                    appendUnique(Candidate(text: entry.word, pinyin: entry.pinyin, consumedKeyCount: fullConsumedKeys))
+                }
+                for entry in domainPool {
                     appendUnique(Candidate(text: entry.word, pinyin: entry.pinyin, consumedKeyCount: fullConsumedKeys))
                 }
                 for entry in sysPool {
@@ -257,7 +287,7 @@ public nonisolated final class CandidateEngine: @unchecked Sendable {
                 }
 
                 if let composed = composeSentence(syllables: validPrefixSyllables, userDB: activeUserDB, now: now) {
-                    if userPool.isEmpty && sysPool.isEmpty {
+                    if userPool.isEmpty && domainPool.isEmpty && sysPool.isEmpty {
                         if !seen.contains(composed.word) {
                             seen.insert(composed.word)
                             let insertIndex = hasTrailingPartial ? results.count : 0
@@ -286,9 +316,13 @@ public nonisolated final class CandidateEngine: @unchecked Sendable {
                 // Standard sequential (non-chord) exact lookup
                 let fullPinyin = allSequences[0]
                 let userExactFull = activeUserDB?.exactMatches(forPinyin: fullPinyin, limit: 15, now: now) ?? []
+                let domainExactFull = domainIndex?.exactMatches(forPinyin: fullPinyin, limit: 15) ?? []
                 let exactFull = db.exactMatches(forPinyin: fullPinyin, limit: 30)
 
                 for entry in userExactFull {
+                    appendUnique(Candidate(text: entry.word, pinyin: entry.pinyin, consumedKeyCount: fullConsumedKeys))
+                }
+                for entry in domainExactFull {
                     appendUnique(Candidate(text: entry.word, pinyin: entry.pinyin, consumedKeyCount: fullConsumedKeys))
                 }
                 for entry in exactFull {
@@ -296,7 +330,7 @@ public nonisolated final class CandidateEngine: @unchecked Sendable {
                 }
 
                 if let composed = composeSentence(syllables: validPrefixSyllables, userDB: activeUserDB, now: now) {
-                    if userExactFull.isEmpty && exactFull.isEmpty {
+                    if userExactFull.isEmpty && domainExactFull.isEmpty && exactFull.isEmpty {
                         if !seen.contains(composed.word) {
                             seen.insert(composed.word)
                             let insertIndex = hasTrailingPartial ? results.count : 0
@@ -325,6 +359,11 @@ public nonisolated final class CandidateEngine: @unchecked Sendable {
                 for altPinyin in allSequences.dropFirst() {
                     if let userAlt = activeUserDB?.exactMatches(forPinyin: altPinyin, limit: 5, now: now) {
                         for entry in userAlt {
+                            appendUnique(Candidate(text: entry.word, pinyin: entry.pinyin, consumedKeyCount: fullConsumedKeys))
+                        }
+                    }
+                    if let domainAlt = domainIndex?.exactMatches(forPinyin: altPinyin, limit: 5) {
+                        for entry in domainAlt {
                             appendUnique(Candidate(text: entry.word, pinyin: entry.pinyin, consumedKeyCount: fullConsumedKeys))
                         }
                     }
@@ -378,17 +417,26 @@ public nonisolated final class CandidateEngine: @unchecked Sendable {
                 let subSeqs = pinyinSequences(for: subSyllables, maxSequences: 6)
 
                 var userSubPool: [UserLexiconEntry] = []
+                var domainSubPool: [LexiconEntry] = []
                 var sysSubPool: [LexiconEntry] = []
                 for subPinyin in subSeqs {
                     if let u = activeUserDB?.exactMatches(forPinyin: subPinyin, limit: 6, now: now) {
                         userSubPool.append(contentsOf: u)
                     }
+                    if let d = domainIndex?.exactMatches(forPinyin: subPinyin, limit: 6) {
+                        domainSubPool.append(contentsOf: d)
+                    }
                     sysSubPool.append(contentsOf: db.exactMatches(forPinyin: subPinyin, limit: 10))
                 }
                 userSubPool.sort { $0.effectiveScore(now: now) > $1.effectiveScore(now: now) }
+                domainSubPool.sort { $0.weight > $1.weight }
                 sysSubPool.sort { $0.weight > $1.weight }
 
                 for entry in userSubPool {
+                    appendUnique(Candidate(text: entry.word, pinyin: entry.pinyin, consumedKeyCount: subConsumedKeys))
+                    if results.count >= maxCount { break }
+                }
+                for entry in domainSubPool {
                     appendUnique(Candidate(text: entry.word, pinyin: entry.pinyin, consumedKeyCount: subConsumedKeys))
                     if results.count >= maxCount { break }
                 }
@@ -460,6 +508,13 @@ public nonisolated final class CandidateEngine: @unchecked Sendable {
                         if lp > spanBestLogProb {
                             spanBestLogProb = lp
                             spanBestWord = userTop.word
+                            spanBestPinyin = key
+                        }
+                    } else if let domainTop = domainIndex?.exactMatches(forPinyin: key, limit: 1).first {
+                        let lp = (spanLen == 1 ? -5.0 : -3.0)
+                        if lp > spanBestLogProb {
+                            spanBestLogProb = lp
+                            spanBestWord = domainTop.word
                             spanBestPinyin = key
                         }
                     } else if let entry = db.exactMatches(forPinyin: key, limit: 1).first {
