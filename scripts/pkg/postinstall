@@ -1,0 +1,30 @@
+#!/bin/bash
+set -e
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+APP_PATH="/Library/Input Methods/volley.app"
+
+# Stop any previously running Volley process
+/usr/bin/killall volley 2>/dev/null || true
+
+# Detect the active logged-in desktop user
+CONSOLE_USER="$(/usr/bin/stat -f '%Su' /dev/console 2>/dev/null || true)"
+if [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ] && [ "$CONSOLE_USER" != "loginwindow" ]; then
+    CONSOLE_UID="$(/usr/bin/id -u "$CONSOLE_USER" 2>/dev/null || true)"
+    USER_HOME="$(/usr/bin/dscl . -read "/Users/$CONSOLE_USER" NFSHomeDirectory 2>/dev/null | /usr/bin/awk '{print $2}' || true)"
+
+    # Remove any legacy per-user installation to prevent duplicate entries in System Settings
+    if [ -n "$USER_HOME" ] && [ -d "$USER_HOME/Library/Input Methods/volley.app" ]; then
+        /bin/rm -rf "$USER_HOME/Library/Input Methods/volley.app" || true
+    fi
+
+    # Register and enable Volley 速录 inside the logged-in user's GUI session
+    if [ -n "$CONSOLE_UID" ] && [ -x "$SCRIPT_DIR/register_ime" ]; then
+        /bin/launchctl asuser "$CONSOLE_UID" "$SCRIPT_DIR/register_ime" "$APP_PATH" || true
+    fi
+
+    # Refresh macOS input menu bar cache
+    /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/killall TextInputMenuAgent 2>/dev/null || true
+fi
+
+exit 0

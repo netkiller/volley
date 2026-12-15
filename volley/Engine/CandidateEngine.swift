@@ -65,6 +65,17 @@ public nonisolated final class CandidateEngine: @unchecked Sendable {
         return candidates(forParse: parse, maxCount: maxCount, useUserMemory: useUserMemory, now: now)
     }
 
+    /// Generate ordered candidates for a raw Quanpin (全拼) keystream.
+    public func candidates(
+        forQuanpin rawInput: String,
+        maxCount: Int = 80,
+        useUserMemory: Bool = true,
+        now: TimeInterval = Date().timeIntervalSince1970
+    ) -> (parse: ShuangpinParseResult, candidates: [Candidate]) {
+        let parse = Quanpin.parse(rawInput)
+        return candidates(forParse: parse, maxCount: maxCount, useUserMemory: useUserMemory, now: now)
+    }
+
     /// Generate ordered candidates for a mixed sequential + chorded token stream.
     public func candidates(
         forTokens tokens: [InputToken],
@@ -102,20 +113,38 @@ public nonisolated final class CandidateEngine: @unchecked Sendable {
         }
 
         let completeSyllables = parse.completeSyllables
-        let hasTrailingPartial = parse.trailingPartialInitial != nil
+        let hasTrailingPartial = (parse.trailingPartialInitial != nil || parse.trailingPartialPrefix != nil)
         let totalRawLen = parse.rawInput.count
 
-        // Case 1: Only a single partial key typed (e.g. "n", "v", "u", "o")
+        // Case 1: Only a partial syllable typed (e.g. "n", "v", "zh", "zho")
         if completeSyllables.isEmpty {
             if let partial = parse.trailingPartialInitial {
                 if let userMatches = activeUserDB?.prefixStemMatches(forStem: partial, limit: 10, now: now) {
                     for entry in userMatches where entry.syllableCount == 1 {
-                        appendUnique(Candidate(text: entry.word, pinyin: entry.pinyin, consumedKeyCount: 1))
+                        appendUnique(Candidate(text: entry.word, pinyin: entry.pinyin, consumedKeyCount: totalRawLen))
                     }
                 }
                 let matches = db.prefixStemMatches(forStem: partial, limit: maxCount)
                 for entry in matches where entry.syllableCount == 1 {
-                    appendUnique(Candidate(text: entry.word, pinyin: entry.pinyin, consumedKeyCount: 1))
+                    appendUnique(Candidate(text: entry.word, pinyin: entry.pinyin, consumedKeyCount: totalRawLen))
+                }
+            } else if let prefix = parse.trailingPartialPrefix {
+                let matchingSyls = Quanpin.matchingSyllables(forPrefix: prefix)
+                var userPool: [UserLexiconEntry] = []
+                var sysPool: [LexiconEntry] = []
+                for syl in matchingSyls {
+                    if let u = activeUserDB?.exactMatches(forPinyin: syl, limit: 8, now: now) {
+                        userPool.append(contentsOf: u)
+                    }
+                    sysPool.append(contentsOf: db.exactMatches(forPinyin: syl, limit: 15))
+                }
+                userPool.sort { $0.effectiveScore(now: now) > $1.effectiveScore(now: now) }
+                sysPool.sort { $0.weight > $1.weight }
+                for entry in userPool {
+                    appendUnique(Candidate(text: entry.word, pinyin: entry.pinyin, consumedKeyCount: totalRawLen))
+                }
+                for entry in sysPool {
+                    appendUnique(Candidate(text: entry.word, pinyin: entry.pinyin, consumedKeyCount: totalRawLen))
                 }
             }
             return (parse, results)
@@ -135,47 +164,70 @@ public nonisolated final class CandidateEngine: @unchecked Sendable {
         }
 
         let allCompleteValid = (validPrefixSyllables.count == completeSyllables.count)
-        let fullConsumedKeys = validPrefixSyllables.count * 2
+        let fullConsumedKeys = validPrefixSyllables.reduce(0) { $0 + $1.rawKeys.count }
         let hasChordAmbiguity = validPrefixSyllables.contains { $0.isChord && $0.pinyinOptions.count > 1 }
 
-        // Case 2: Trailing partial initial AND all preceding syllables are valid (e.g. "nih" -> "ni h")
-        if hasTrailingPartial, allCompleteValid, let trailingInit = parse.trailingPartialInitial {
+        // Case 2: Trailing partial initial OR multi-letter Quanpin prefix (e.g. "nih" or "zhonggu")
+        if hasTrailingPartial, allCompleteValid {
             let prefixSequences = pinyinSequences(for: validPrefixSyllables, maxSequences: 8)
             let targetSyllableCount = validPrefixSyllables.count + 1
 
-            var userStemPool: [UserLexiconEntry] = []
-            var sysStemPool: [LexiconEntry] = []
-            for seq in prefixSequences {
-                let stem = seq + " " + trailingInit
-                if let u = activeUserDB?.prefixStemMatches(forStem: stem, limit: 10, now: now) {
-                    userStemPool.append(contentsOf: u.filter { $0.syllableCount == targetSyllableCount })
-                }
-                let s = db.prefixStemMatches(forStem: stem, limit: 20)
-                sysStemPool.append(contentsOf: s.filter { $0.syllableCount == targetSyllableCount })
-            }
-            userStemPool.sort { $0.effectiveScore(now: now) > $1.effectiveScore(now: now) }
-            sysStemPool.sort { $0.weight > $1.weight }
-
-            for entry in userStemPool {
-                appendUnique(Candidate(text: entry.word, pinyin: entry.pinyin, consumedKeyCount: totalRawLen))
-            }
-            for entry in sysStemPool {
-                appendUnique(Candidate(text: entry.word, pinyin: entry.pinyin, consumedKeyCount: totalRawLen))
-            }
-
-            if validPrefixSyllables.count >= 2, results.isEmpty {
-                if let composed = composeSentence(syllables: validPrefixSyllables, userDB: activeUserDB, now: now) {
-                    let partialChars = db.prefixStemMatches(forStem: trailingInit, limit: 1)
-                    if let firstChar = partialChars.first, firstChar.syllableCount == 1 {
-                        appendUnique(
-                            Candidate(
-                                text: composed.word + firstChar.word,
-                                pinyin: composed.pinyin + " " + firstChar.pinyin,
-                                consumedKeyCount: totalRawLen,
-                                isSentenceComposition: true
-                            )
-                        )
+            if let trailingInit = parse.trailingPartialInitial {
+                var userStemPool: [UserLexiconEntry] = []
+                var sysStemPool: [LexiconEntry] = []
+                for seq in prefixSequences {
+                    let stem = seq + " " + trailingInit
+                    if let u = activeUserDB?.prefixStemMatches(forStem: stem, limit: 10, now: now) {
+                        userStemPool.append(contentsOf: u.filter { $0.syllableCount == targetSyllableCount })
                     }
+                    let s = db.prefixStemMatches(forStem: stem, limit: 20)
+                    sysStemPool.append(contentsOf: s.filter { $0.syllableCount == targetSyllableCount })
+                }
+                userStemPool.sort { $0.effectiveScore(now: now) > $1.effectiveScore(now: now) }
+                sysStemPool.sort { $0.weight > $1.weight }
+
+                for entry in userStemPool {
+                    appendUnique(Candidate(text: entry.word, pinyin: entry.pinyin, consumedKeyCount: totalRawLen))
+                }
+                for entry in sysStemPool {
+                    appendUnique(Candidate(text: entry.word, pinyin: entry.pinyin, consumedKeyCount: totalRawLen))
+                }
+
+                if validPrefixSyllables.count >= 2, results.isEmpty {
+                    if let composed = composeSentence(syllables: validPrefixSyllables, userDB: activeUserDB, now: now) {
+                        let partialChars = db.prefixStemMatches(forStem: trailingInit, limit: 1)
+                        if let firstChar = partialChars.first, firstChar.syllableCount == 1 {
+                            appendUnique(
+                                Candidate(
+                                    text: composed.word + firstChar.word,
+                                    pinyin: composed.pinyin + " " + firstChar.pinyin,
+                                    consumedKeyCount: totalRawLen,
+                                    isSentenceComposition: true
+                                )
+                            )
+                        }
+                    }
+                }
+            } else if let trailingPrefix = parse.trailingPartialPrefix {
+                let matchingSyls = Quanpin.matchingSyllables(forPrefix: trailingPrefix).prefix(8)
+                var userPool: [UserLexiconEntry] = []
+                var sysPool: [LexiconEntry] = []
+                for seq in prefixSequences.prefix(4) {
+                    for syl in matchingSyls {
+                        let fullKey = seq + " " + syl
+                        if let u = activeUserDB?.exactMatches(forPinyin: fullKey, limit: 6, now: now) {
+                            userPool.append(contentsOf: u)
+                        }
+                        sysPool.append(contentsOf: db.exactMatches(forPinyin: fullKey, limit: 10))
+                    }
+                }
+                userPool.sort { $0.effectiveScore(now: now) > $1.effectiveScore(now: now) }
+                sysPool.sort { $0.weight > $1.weight }
+                for entry in userPool {
+                    appendUnique(Candidate(text: entry.word, pinyin: entry.pinyin, consumedKeyCount: totalRawLen))
+                }
+                for entry in sysPool {
+                    appendUnique(Candidate(text: entry.word, pinyin: entry.pinyin, consumedKeyCount: totalRawLen))
                 }
             }
         }
@@ -284,6 +336,7 @@ public nonisolated final class CandidateEngine: @unchecked Sendable {
         } else {
             // Single complete syllable
             let syl = validPrefixSyllables[0]
+            let sylRawLen = syl.rawKeys.count
             var userSingleEntries: [UserLexiconEntry] = []
             for opt in syl.pinyinOptions {
                 if let u = activeUserDB?.exactMatches(forPinyin: opt, limit: 12, now: now) {
@@ -292,7 +345,7 @@ public nonisolated final class CandidateEngine: @unchecked Sendable {
             }
             userSingleEntries.sort { $0.effectiveScore(now: now) > $1.effectiveScore(now: now) }
             for entry in userSingleEntries {
-                appendUnique(Candidate(text: entry.word, pinyin: entry.pinyin, consumedKeyCount: 2))
+                appendUnique(Candidate(text: entry.word, pinyin: entry.pinyin, consumedKeyCount: sylRawLen))
             }
 
             if syl.isChord && syl.prioritizeByFrequency && syl.pinyinOptions.count > 1 {
@@ -303,14 +356,14 @@ public nonisolated final class CandidateEngine: @unchecked Sendable {
                 }
                 mergedSys.sort { $0.weight > $1.weight }
                 for entry in mergedSys {
-                    appendUnique(Candidate(text: entry.word, pinyin: entry.pinyin, consumedKeyCount: 2))
+                    appendUnique(Candidate(text: entry.word, pinyin: entry.pinyin, consumedKeyCount: sylRawLen))
                 }
             } else {
                 // Sequential or arrival-ordered: primary option first, then secondary options
                 for opt in syl.pinyinOptions {
                     let limit = (opt == syl.pinyinOptions[0]) ? maxCount : 25
                     for entry in db.exactMatches(forPinyin: opt, limit: limit) {
-                        appendUnique(Candidate(text: entry.word, pinyin: entry.pinyin, consumedKeyCount: 2))
+                        appendUnique(Candidate(text: entry.word, pinyin: entry.pinyin, consumedKeyCount: sylRawLen))
                     }
                 }
             }
@@ -321,6 +374,7 @@ public nonisolated final class CandidateEngine: @unchecked Sendable {
             for len in stride(from: validPrefixSyllables.count - 1, through: 2, by: -1) {
                 if results.count >= maxCount { break }
                 let subSyllables = Array(validPrefixSyllables[0..<len])
+                let subConsumedKeys = subSyllables.reduce(0) { $0 + $1.rawKeys.count }
                 let subSeqs = pinyinSequences(for: subSyllables, maxSequences: 6)
 
                 var userSubPool: [UserLexiconEntry] = []
@@ -335,11 +389,11 @@ public nonisolated final class CandidateEngine: @unchecked Sendable {
                 sysSubPool.sort { $0.weight > $1.weight }
 
                 for entry in userSubPool {
-                    appendUnique(Candidate(text: entry.word, pinyin: entry.pinyin, consumedKeyCount: len * 2))
+                    appendUnique(Candidate(text: entry.word, pinyin: entry.pinyin, consumedKeyCount: subConsumedKeys))
                     if results.count >= maxCount { break }
                 }
                 for entry in sysSubPool {
-                    appendUnique(Candidate(text: entry.word, pinyin: entry.pinyin, consumedKeyCount: len * 2))
+                    appendUnique(Candidate(text: entry.word, pinyin: entry.pinyin, consumedKeyCount: subConsumedKeys))
                     if results.count >= maxCount { break }
                 }
             }
@@ -347,16 +401,17 @@ public nonisolated final class CandidateEngine: @unchecked Sendable {
             // First-syllable single characters at the end
             if results.count < maxCount {
                 let firstSyl = validPrefixSyllables[0]
+                let firstConsumedKeys = firstSyl.rawKeys.count
                 for opt in firstSyl.pinyinOptions {
                     if let userFirst = activeUserDB?.exactMatches(forPinyin: opt, limit: 8, now: now) {
                         for entry in userFirst {
-                            appendUnique(Candidate(text: entry.word, pinyin: entry.pinyin, consumedKeyCount: 2))
+                            appendUnique(Candidate(text: entry.word, pinyin: entry.pinyin, consumedKeyCount: firstConsumedKeys))
                             if results.count >= maxCount { break }
                         }
                     }
                     let singleMatches = db.exactMatches(forPinyin: opt, limit: maxCount - results.count)
                     for entry in singleMatches {
-                        appendUnique(Candidate(text: entry.word, pinyin: entry.pinyin, consumedKeyCount: 2))
+                        appendUnique(Candidate(text: entry.word, pinyin: entry.pinyin, consumedKeyCount: firstConsumedKeys))
                         if results.count >= maxCount { break }
                     }
                 }

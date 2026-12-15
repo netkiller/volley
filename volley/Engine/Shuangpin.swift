@@ -24,12 +24,16 @@ public nonisolated struct InputToken: Equatable, Sendable {
 }
 
 public nonisolated struct ShuangpinSyllable: Equatable, Sendable {
-    /// Raw keys typed for this syllable (1 or 2 characters, e.g. "ni", "hk", "j;", "v").
+    /// Raw keys typed for this syllable (e.g. "ni", "hk", "j;", "v" in Shuangpin; "zhong", "guo", "zho" in Quanpin).
     public let rawKeys: String
     /// Decoded valid Mandarin pinyin candidates in priority order (empty if partial or invalid).
     public let pinyinOptions: [String]
-    /// For a 1-key partial syllable, the initial string used for prefix lookup ("zh", "ch", "sh", "0" for zero-initial, or single letter).
+    /// For a 1-initial partial syllable, the initial string used for prefix stem lookup ("zh", "ch", "sh", "0", or single letter).
     public let partialInitial: String?
+    /// For a multi-letter incomplete Quanpin prefix (e.g. "zho", "shua"), the raw prefix for syllable expansion.
+    public let partialPrefix: String?
+    /// Whether this syllable is complete (2 keys in Shuangpin, or a complete valid syllable in Quanpin).
+    public let isComplete: Bool
     /// Whether this syllable came from a simultaneous chord (并击).
     public let isChord: Bool
     /// Whether ambiguous chord options should be ranked purely by corpus/user frequency.
@@ -39,22 +43,28 @@ public nonisolated struct ShuangpinSyllable: Equatable, Sendable {
         rawKeys: String,
         pinyinOptions: [String],
         partialInitial: String?,
+        partialPrefix: String? = nil,
+        isComplete: Bool? = nil,
         isChord: Bool = false,
         prioritizeByFrequency: Bool = false
     ) {
         self.rawKeys = rawKeys
         self.pinyinOptions = pinyinOptions
         self.partialInitial = partialInitial
+        self.partialPrefix = partialPrefix
+        self.isComplete = isComplete ?? (rawKeys.count == 2)
         self.isChord = isChord
         self.prioritizeByFrequency = prioritizeByFrequency
     }
 
-    public var isComplete: Bool { rawKeys.count == 2 }
     public var primaryPinyin: String? { pinyinOptions.first }
 
     public var displayText: String {
         if let first = pinyinOptions.first {
             return first
+        }
+        if let partialPrefix, !partialPrefix.isEmpty {
+            return partialPrefix
         }
         if let partial = partialInitial {
             return partial == "0" ? rawKeys : partial
@@ -78,6 +88,11 @@ public nonisolated struct ShuangpinParseResult: Equatable, Sendable {
     public var trailingPartialInitial: String? {
         guard let last = syllables.last, !last.isComplete else { return nil }
         return last.partialInitial
+    }
+
+    public var trailingPartialPrefix: String? {
+        guard let last = syllables.last, !last.isComplete else { return nil }
+        return last.partialPrefix
     }
 
     public var preeditText: String {

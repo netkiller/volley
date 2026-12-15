@@ -53,7 +53,9 @@ final class VolleySettings: ObservableObject {
     static let shared = VolleySettings()
 
     private enum Keys {
+        static let inputMode = "volley.inputMode"
         static let shuangpinScheme = "volley.shuangpinScheme"
+        static let pinyinKeyboardLayout = "volley.pinyinKeyboardLayout"
         static let enableChordInput = "volley.enableChordInput"
         static let chordWindowMs = "volley.chordWindowMs"
         static let enableChordAutoReorder = "volley.enableChordAutoReorder"
@@ -68,8 +70,16 @@ final class VolleySettings: ObservableObject {
 
     private let defaults: UserDefaults
 
+    @Published var inputMode: VolleyInputMode {
+        didSet { defaults.set(inputMode.rawValue, forKey: Keys.inputMode) }
+    }
+
     @Published var shuangpinScheme: ShuangpinScheme {
         didSet { defaults.set(shuangpinScheme.rawValue, forKey: Keys.shuangpinScheme) }
+    }
+
+    @Published var pinyinKeyboardLayout: PinyinKeyboardLayout {
+        didSet { defaults.set(pinyinKeyboardLayout.rawValue, forKey: Keys.pinyinKeyboardLayout) }
     }
 
     @Published var enableChordInput: Bool {
@@ -115,11 +125,25 @@ final class VolleySettings: ObservableObject {
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
 
+        if let raw = defaults.string(forKey: Keys.inputMode),
+           let parsed = VolleyInputMode(rawValue: raw) {
+            self.inputMode = parsed
+        } else {
+            self.inputMode = .shuangpin
+        }
+
         if let raw = defaults.string(forKey: Keys.shuangpinScheme),
            let parsed = ShuangpinScheme(rawValue: raw) {
             self.shuangpinScheme = parsed
         } else {
             self.shuangpinScheme = .microsoft
+        }
+
+        if let raw = defaults.string(forKey: Keys.pinyinKeyboardLayout),
+           let parsed = PinyinKeyboardLayout(rawValue: raw) {
+            self.pinyinKeyboardLayout = parsed
+        } else {
+            self.pinyinKeyboardLayout = .qwerty
         }
 
         if defaults.object(forKey: Keys.enableChordInput) == nil {

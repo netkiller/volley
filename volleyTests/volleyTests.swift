@@ -298,4 +298,45 @@ struct volleyTests {
         #expect(session.candidates.first?.text == "北京")
         session.clear()
     }
+
+    @Test func testQuanpinAndPinyinKeyboardLayouts() throws {
+        let engine = try loadCandidateEngine()
+        let session = InputSession(engine: engine, inputMode: .quanpin, pageSize: 5)
+
+        // Full Quanpin words & sentences
+        #expect(engine.candidates(forQuanpin: "nihao").candidates.first?.text == "你好")
+        #expect(engine.candidates(forQuanpin: "zhongguo").candidates.first?.text == "中国")
+        #expect(engine.candidates(forQuanpin: "beijing").candidates.first?.text == "北京")
+        #expect(engine.candidates(forQuanpin: "weiruanshuangpin").candidates.first?.text == "微软双拼")
+        #expect(engine.candidates(forQuanpin: "xi'an").candidates.first?.text == "西安")
+
+        // Partial mid-syllable prefixes
+        #expect(engine.candidates(forQuanpin: "zho").candidates.map(\.text).contains("中"))
+        #expect(engine.candidates(forQuanpin: "zhongg").candidates.first?.text == "中国")
+
+        // Partial commit in Quanpin: "zhongguo" -> pick "中" (5 chars), leaves "guo"
+        for ch in "zhongguo" { session.appendKey(ch) }
+        #expect(session.candidates.first?.text == "中国")
+        let zhongIdx = try #require(session.candidates.firstIndex(where: { $0.text == "中" && $0.consumedKeyCount == 5 }))
+        for _ in 0..<zhongIdx { session.moveSelectionRight() }
+        let c1 = session.commitHighlightedCandidate()
+        #expect(c1.committedText == "中")
+        #expect(c1.hasRemainingComposition == true)
+        #expect(session.rawBuffer == "guo")
+        #expect(session.candidates.map(\.text).contains("国"))
+        session.clear()
+
+        // Verify QWERTY, Dvorak, Colemak-DH all contain all 26 unique letters a-z across 3x10 rows
+        for layout in PinyinKeyboardLayout.allCases {
+            let rows = layout.keyboardRows
+            #expect(rows.count == 3)
+            #expect(rows.allSatisfy { $0.count == 10 })
+            let letters = Set(rows.flatMap { $0 }.map(\.character).filter { $0 >= "a" && $0 <= "z" })
+            #expect(letters.count == 26)
+        }
+        // Spot-check Dvorak & Colemak-DH physical key remappings (physical F = keyCode 3)
+        #expect(PinyinKeyboardLayout.qwerty.character(forKeyCode: 3) == "f")
+        #expect(PinyinKeyboardLayout.dvorak.character(forKeyCode: 3) == "u")
+        #expect(PinyinKeyboardLayout.colemakDH.character(forKeyCode: 3) == "t")
+    }
 }

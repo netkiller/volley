@@ -24,6 +24,7 @@ final class VolleyInputController: IMKInputController {
         let settings = VolleySettings.shared
         return InputSession(
             engine: engine,
+            inputMode: settings.inputMode,
             scheme: settings.shuangpinScheme,
             pageSize: settings.pageSize,
             enableUserLearning: settings.enableUserLearning,
@@ -67,6 +68,7 @@ final class VolleyInputController: IMKInputController {
 
     private func syncSessionSettings(_ session: InputSession) {
         let settings = VolleySettings.shared
+        session.inputMode = settings.inputMode
         session.scheme = settings.shuangpinScheme
         session.pageSize = settings.pageSize
         session.enableUserLearning = settings.enableUserLearning
@@ -390,12 +392,21 @@ final class VolleyInputController: IMKInputController {
     private func handleChineseKeyDown(_ event: NSEvent, session: InputSession, client: IMKTextInput) -> Bool {
         let keyCode = event.keyCode
         let hasShift = event.modifierFlags.contains(.shift)
-        let chars = event.characters ?? ""
-        let rawChars = event.charactersIgnoringModifiers ?? ""
         let settings = VolleySettings.shared
 
-        // MARK: Chord (并击) Interception Layer
-        if settings.enableChordInput {
+        // In Quanpin (拼音) mode with Dvorak or Colemak-DH selected, remap physical ANSI keys
+        var chars = event.characters ?? ""
+        var rawChars = event.charactersIgnoringModifiers ?? ""
+        if session.inputMode == .quanpin,
+           settings.pinyinKeyboardLayout != .qwerty,
+           !hasShift,
+           let remapped = settings.pinyinKeyboardLayout.character(forKeyCode: keyCode) {
+            chars = String(remapped)
+            rawChars = String(remapped)
+        }
+
+        // MARK: Chord (并击) Interception Layer (Shuangpin mode only)
+        if session.inputMode == .shuangpin, settings.enableChordInput {
             let singleLowerChar: Character? = (!hasShift && chars.count == 1) ? chars.first : nil
 
             if let pending = pendingChordKey {
@@ -594,9 +605,10 @@ final class VolleyInputController: IMKInputController {
             return true
         }
 
-        // Semicolon `;`: contextual `ing` final in schemes that use `;`, else commit + `；`
+        // Semicolon `;`: contextual `ing` final in Shuangpin schemes that use `;`, else commit + `；`
         if !hasShift, chars == ";" {
-            if Shuangpin.canAcceptSemicolonAsFinal(currentRawInput: session.rawBuffer, scheme: session.scheme) {
+            if session.inputMode == .shuangpin,
+               Shuangpin.canAcceptSemicolonAsFinal(currentRawInput: session.rawBuffer, scheme: session.scheme) {
                 session.appendKey(";")
                 refreshCompositionUI(session: session, client: client)
                 return true
@@ -604,6 +616,13 @@ final class VolleyInputController: IMKInputController {
                 commitAllAndAppend(punctuation: "；", session: session, client: client)
                 return true
             }
+        }
+
+        // In Quanpin mode, apostrophe `'` acts as an explicit syllable separator (e.g. xi'an -> 西安)
+        if session.inputMode == .quanpin, !hasShift, chars == "'" {
+            session.appendKey("'")
+            refreshCompositionUI(session: session, client: client)
+            return true
         }
 
         // Lowercase a-z extends Shuangpin buffer

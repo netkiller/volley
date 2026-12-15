@@ -22,7 +22,8 @@ private final class SettingsUIState: ObservableObject {
     @Published var showResetConfirm: Bool = false
     @Published var copiedToast: String? = nil
 
-    // Live keyboard chord test state (used in 双拼布局 tab)
+    // Live keyboard chord / NKRO test state (used in 双拼布局 & 拼音布局 tabs)
+    @Published var pressedKeyCodes: Set<UInt16> = []
     @Published var pressedKeys: Set<String> = []
     @Published var chordTestResult: ChordTestResult = .idle
 
@@ -43,19 +44,21 @@ private final class SettingsUIState: ObservableObject {
         }
     }
 
-    func handleTestKeyDown(_ keyLabel: String) {
-        pressedKeys.insert(keyLabel)
-        if pressedKeys.count > maxSimultaneousInBurst {
-            maxSimultaneousInBurst = pressedKeys.count
+    func handleTestKeyDown(keyCode: UInt16, qwertyLabel: String) {
+        pressedKeyCodes.insert(keyCode)
+        pressedKeys.insert(qwertyLabel)
+        if pressedKeyCodes.count > maxSimultaneousInBurst {
+            maxSimultaneousInBurst = pressedKeyCodes.count
         }
-        if pressedKeys.count >= 2 {
+        if pressedKeyCodes.count >= 2 {
             chordTestResult = .supported
         }
     }
 
-    func handleTestKeyUp(_ keyLabel: String) {
-        pressedKeys.remove(keyLabel)
-        if pressedKeys.isEmpty {
+    func handleTestKeyUp(keyCode: UInt16, qwertyLabel: String) {
+        pressedKeyCodes.remove(keyCode)
+        pressedKeys.remove(qwertyLabel)
+        if pressedKeyCodes.isEmpty {
             if maxSimultaneousInBurst == 1 {
                 chordTestResult = .notSupported
             }
@@ -64,6 +67,7 @@ private final class SettingsUIState: ObservableObject {
     }
 
     func resetPressedKeys() {
+        pressedKeyCodes.removeAll()
         pressedKeys.removeAll()
         maxSimultaneousInBurst = 0
     }
@@ -83,7 +87,10 @@ private struct SettingsRootView: View {
 
             layoutTab
                 .tabItem {
-                    Label("双拼布局", systemImage: "keyboard")
+                    Label(
+                        settings.inputMode == .shuangpin ? "双拼布局" : "拼音布局",
+                        systemImage: "keyboard"
+                    )
                 }
                 .tag(1)
 
@@ -101,19 +108,36 @@ private struct SettingsRootView: View {
     }
 
     private var generalTab: some View {
-        Form {
-            Section("并击输入（速录模式）") {
-                Toggle("启用声韵并击（同时按下声母与韵母，一击成音）", isOn: $settings.enableChordInput)
-                Toggle("并击容错重排（韵母先按下时自动纠正声韵顺序）", isOn: $settings.enableChordAutoReorder)
-                    .disabled(!settings.enableChordInput)
-                Picker("并击判定窗口", selection: $settings.chordWindowMs) {
-                    Text("40 ms（极速）").tag(40)
-                    Text("55 ms（推荐）").tag(55)
-                    Text("75 ms（宽松）").tag(75)
-                    Text("100 ms（超宽）").tag(100)
+        VStack(spacing: 8) {
+            // Horizontally centered sliding segmented toggle: 双拼 | 拼音
+            HStack {
+                Spacer()
+                Picker("输入模式", selection: $settings.inputMode) {
+                    ForEach(VolleyInputMode.allCases) { mode in
+                        Text(mode.displayName).tag(mode)
+                    }
                 }
-                .disabled(!settings.enableChordInput)
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 220)
+                Spacer()
             }
+            .padding(.top, 4)
+
+            Form {
+                Section("并击输入（速录模式）") {
+                    Toggle("启用声韵并击（同时按下声母与韵母，一击成音）", isOn: $settings.enableChordInput)
+                        .disabled(settings.inputMode == .quanpin)
+                    Toggle("并击容错重排（韵母先按下时自动纠正声韵顺序）", isOn: $settings.enableChordAutoReorder)
+                        .disabled(settings.inputMode == .quanpin || !settings.enableChordInput)
+                    Picker("并击判定窗口", selection: $settings.chordWindowMs) {
+                        Text("40 ms（极速）").tag(40)
+                        Text("55 ms（推荐）").tag(55)
+                        Text("75 ms（宽松）").tag(75)
+                        Text("100 ms（超宽）").tag(100)
+                    }
+                    .disabled(settings.inputMode == .quanpin || !settings.enableChordInput)
+                }
 
             Section("词频调整记忆") {
                 Toggle("启用词频调整记忆（优先推荐常用及最近选择的词）", isOn: $settings.enableUserLearning)
@@ -165,7 +189,8 @@ private struct SettingsRootView: View {
                 Toggle("切换中/英模式时显示浮动提示（中 / 英）", isOn: $settings.showModeHUD)
             }
         }
-        .formStyle(.grouped)
+            .formStyle(.grouped)
+        }
         .alert("确定清空所有词频记忆？", isPresented: $uiState.showResetConfirm) {
             Button("取消", role: .cancel) {}
             Button("清空", role: .destructive) {
@@ -177,7 +202,16 @@ private struct SettingsRootView: View {
         }
     }
 
+    @ViewBuilder
     private var layoutTab: some View {
+        if settings.inputMode == .shuangpin {
+            shuangpinLayoutTab
+        } else {
+            pinyinLayoutTab
+        }
+    }
+
+    private var shuangpinLayoutTab: some View {
         let scheme = settings.shuangpinScheme
         let rows = scheme.keyboardRows
 
@@ -201,13 +235,27 @@ private struct SettingsRootView: View {
             Text(scheme.chartTitle)
                 .font(.headline)
 
-            // Dynamic 3-row QWERTY keymap grid with live key lighting
-            VStack(spacing: 6) {
-                ForEach(Array(rows.enumerated()), id: \.offset) { rowIndex, row in
-                    keyRow(row, indent: rowIndex == 2 ? 12 : 0)
+            // Dynamic 3-row staggered ANSI keyboard chart with live key lighting
+            HStack {
+                Spacer(minLength: 0)
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(Array(rows.enumerated()), id: \.offset) { rowIndex, row in
+                        let stagger: CGFloat = rowIndex == 1 ? 13 : (rowIndex == 2 ? 36 : 0)
+                        keyRow(row, indent: stagger)
+                    }
                 }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 10)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color.secondary.opacity(0.06))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(Color(nsColor: .separatorColor).opacity(0.35), lineWidth: 0.6)
+                )
+                Spacer(minLength: 0)
             }
-            .frame(maxWidth: .infinity)
 
             // Scheme-specific reminders & notes
             VStack(alignment: .leading, spacing: 4) {
@@ -234,6 +282,113 @@ private struct SettingsRootView: View {
                 .padding(.bottom, 2)
         }
         .padding(.horizontal, 6)
+    }
+
+    private var pinyinLayoutTab: some View {
+        let layout = settings.pinyinKeyboardLayout
+        let rows = layout.keyboardRows
+
+        return VStack(alignment: .leading, spacing: 11) {
+            // Horizontally centered sliding segmented control: QWERTY | Dvorak | Colemak-DH
+            HStack {
+                Spacer()
+                Picker("键盘布局", selection: $settings.pinyinKeyboardLayout) {
+                    ForEach(PinyinKeyboardLayout.allCases) { item in
+                        Text(item.displayName).tag(item)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 300)
+                Spacer()
+            }
+            .padding(.top, 2)
+
+            Text(layout.chartTitle)
+                .font(.headline)
+
+            // Dynamic 3-row staggered ANSI 30-key keyboard chart (QWERTY / Dvorak / Colemak-DH)
+            HStack {
+                Spacer(minLength: 0)
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(Array(rows.enumerated()), id: \.offset) { rowIndex, row in
+                        let stagger: CGFloat = rowIndex == 1 ? 13 : (rowIndex == 2 ? 36 : 0)
+                        pinyinKeyRow(row, indent: stagger)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 10)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color.secondary.opacity(0.06))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(Color(nsColor: .separatorColor).opacity(0.35), lineWidth: 0.6)
+                )
+                Spacer(minLength: 0)
+            }
+
+            // Layout notes
+            VStack(alignment: .leading, spacing: 5) {
+                ForEach(layout.notes, id: \.self) { note in
+                    Text("• \(note)")
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .padding(.top, 4)
+
+            Spacer(minLength: 4)
+
+            // Preserved NKRO / simultaneous chord detection banner
+            chordStatusBanner
+                .frame(maxWidth: .infinity)
+
+            Text("请同时按下两个字母键检查你的键盘是否支持并击")
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .center)
+                .padding(.bottom, 2)
+        }
+        .padding(.horizontal, 6)
+    }
+
+    private func pinyinKeyRow(_ keys: [PinyinKeyCap], indent: CGFloat) -> some View {
+        HStack(spacing: 4.5) {
+            ForEach(keys) { cap in
+                let isPressed = uiState.pressedKeyCodes.contains(cap.keyCode)
+                VStack(spacing: 2) {
+                    Text(cap.keyLabel)
+                        .font(.system(size: 14, weight: .bold, design: .rounded))
+                        .foregroundStyle(isPressed ? Color.white : .primary)
+                    if cap.isHomeKey {
+                        Capsule()
+                            .fill(isPressed ? Color.white.opacity(0.85) : Color.accentColor.opacity(0.55))
+                            .frame(width: 12, height: 2)
+                    } else {
+                        Color.clear.frame(width: 12, height: 2)
+                    }
+                }
+                .frame(width: 44, height: 46)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(isPressed ? Color.accentColor : Color(nsColor: .controlBackgroundColor))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .stroke(
+                            isPressed ? Color.white.opacity(0.7) : Color(nsColor: .separatorColor).opacity(0.6),
+                            lineWidth: isPressed ? 1.2 : 0.7
+                        )
+                )
+                .shadow(color: isPressed ? Color.accentColor.opacity(0.55) : .clear, radius: isPressed ? 5 : 0)
+                .scaleEffect(isPressed ? 0.94 : 1.0)
+                .animation(.easeOut(duration: 0.08), value: isPressed)
+            }
+        }
+        .padding(.leading, indent)
     }
 
     @ViewBuilder
@@ -293,7 +448,7 @@ private struct SettingsRootView: View {
     }
 
     private func keyRow(_ keys: [ShuangpinKeyCap], indent: CGFloat) -> some View {
-        HStack(spacing: 5) {
+        HStack(spacing: 4.5) {
             ForEach(keys) { cap in
                 let isPressed = uiState.pressedKeys.contains(cap.keyLabel)
                 VStack(spacing: 2) {
@@ -317,7 +472,7 @@ private struct SettingsRootView: View {
                 }
                 .padding(.horizontal, 4)
                 .padding(.vertical, 5)
-                .frame(width: 47, height: 48)
+                .frame(width: 44, height: 46)
                 .background(
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
                         .fill(isPressed ? Color.accentColor : Color(nsColor: .controlBackgroundColor))
@@ -445,7 +600,7 @@ private struct SettingsRootView: View {
             } label: {
                 Text(value)
                     .font(.system(size: 12.5))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(.primary)
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
@@ -471,7 +626,7 @@ private struct SettingsRootView: View {
                 HStack(spacing: 4) {
                     Text(value)
                         .font(.system(size: 12.5).monospacedDigit())
-                        .foregroundStyle(.white)
+                        .foregroundStyle(.primary)
                     Image(systemName: "doc.on.doc")
                         .font(.system(size: 10))
                         .foregroundStyle(.tertiary)
@@ -554,7 +709,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         0: "A", 1: "S", 2: "D", 3: "F", 4: "H", 5: "G", 6: "Z", 7: "X", 8: "C", 9: "V",
         11: "B", 12: "Q", 13: "W", 14: "E", 15: "R", 16: "Y", 17: "T",
         31: "O", 32: "U", 34: "I", 35: "P", 37: "L", 38: "J", 40: "K", 41: ";",
-        45: "N", 46: "M"
+        43: ",", 44: "/", 45: "N", 46: "M", 47: "."
     ]
 
     private var window: NSWindow?
@@ -620,9 +775,9 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             }
 
             if event.type == .keyDown {
-                self.uiState.handleTestKeyDown(keyLabel)
+                self.uiState.handleTestKeyDown(keyCode: event.keyCode, qwertyLabel: keyLabel)
             } else if event.type == .keyUp {
-                self.uiState.handleTestKeyUp(keyLabel)
+                self.uiState.handleTestKeyUp(keyCode: event.keyCode, qwertyLabel: keyLabel)
             }
             // Swallow key event in layout test tab to avoid system alert beep
             return nil

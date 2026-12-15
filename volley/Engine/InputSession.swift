@@ -15,6 +15,7 @@ public nonisolated struct CommitResult: Equatable, Sendable {
 }
 
 public nonisolated final class InputSession {
+    public var inputMode: VolleyInputMode
     public var scheme: ShuangpinScheme
     public var pageSize: Int
     public let maxBufferLength: Int
@@ -33,6 +34,7 @@ public nonisolated final class InputSession {
 
     public init(
         engine: CandidateEngine,
+        inputMode: VolleyInputMode = .shuangpin,
         scheme: ShuangpinScheme = .microsoft,
         pageSize: Int = 5,
         maxBufferLength: Int = 64,
@@ -41,6 +43,7 @@ public nonisolated final class InputSession {
         enableChordAutoReorder: Bool = true
     ) {
         self.engine = engine
+        self.inputMode = inputMode
         self.scheme = scheme
         self.pageSize = pageSize
         self.maxBufferLength = maxBufferLength
@@ -62,15 +65,14 @@ public nonisolated final class InputSession {
         rawBuffer.count % 2 == 0
     }
 
-    /// Preedit text displayed above the candidates, automatically reflecting the disambiguated chord pinyin.
+    /// Preedit text displayed above the candidates, automatically reflecting disambiguated chord pinyin.
     public var preeditText: String {
-        let completeKeyCount = parseResult.completeSyllables.count * 2
+        let completeKeyCount = parseResult.completeSyllables.reduce(0) { $0 + $1.rawKeys.count }
         if let top = candidates.first,
            !top.pinyin.isEmpty,
            top.consumedKeyCount >= completeKeyCount,
            completeKeyCount > 0 {
             if let trailing = parseResult.syllables.last, !trailing.isComplete {
-                // If top candidate already consumed the trailing partial key (e.g. prefix match), show its full pinyin
                 if top.consumedKeyCount == rawBuffer.count {
                     return top.pinyin
                 }
@@ -241,13 +243,23 @@ public nonisolated final class InputSession {
             clear()
             return
         }
-        let result = engine.candidates(
-            forTokens: tokens,
-            scheme: scheme,
-            allowChordAutoReorder: enableChordAutoReorder,
-            maxCount: 80,
-            useUserMemory: enableUserLearning
-        )
+        let result: (parse: ShuangpinParseResult, candidates: [Candidate])
+        switch inputMode {
+        case .shuangpin:
+            result = engine.candidates(
+                forTokens: tokens,
+                scheme: scheme,
+                allowChordAutoReorder: enableChordAutoReorder,
+                maxCount: 80,
+                useUserMemory: enableUserLearning
+            )
+        case .quanpin:
+            result = engine.candidates(
+                forQuanpin: rawBuffer,
+                maxCount: 80,
+                useUserMemory: enableUserLearning
+            )
+        }
         parseResult = result.parse
         candidates = result.candidates
         selectedIndex = 0
