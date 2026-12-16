@@ -20,7 +20,8 @@ final class VolleyEngineProvider {
     private init() {
         self.englishPredictor = EnglishWordPredictor(bundle: .main)
         if let en = self.englishPredictor {
-            Self.logger.info("Loaded English predictor with \(en.totalWordCount) words")
+            EnglishLexiconManager.shared.attach(predictor: en)
+            Self.logger.info("Loaded English predictor with \(en.totalWordCount) base words and \(EnglishLexiconManager.shared.activeTermCount) domain terms")
         }
 
         let userDBPath = UserLexiconDatabase.defaultDatabaseURL.path

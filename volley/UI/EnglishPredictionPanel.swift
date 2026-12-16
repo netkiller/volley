@@ -29,7 +29,11 @@ private struct EnglishPredictionBarView: View {
                 Button {
                     model.onSelectIndex?(idx)
                 } label: {
-                    HStack(spacing: 5) {
+                    HStack(alignment: .firstTextBaseline, spacing: 4) {
+                        Text("\(idx + 1)")
+                            .font(.system(size: 11, weight: .medium).monospacedDigit())
+                            .foregroundStyle(isHighlighted ? Color.white.opacity(0.85) : .secondary)
+
                         HStack(spacing: 0) {
                             Text(model.typedPrefix)
                                 .font(.system(size: 13.5, weight: .semibold))
@@ -86,6 +90,7 @@ final class EnglishPredictionPanelController {
     private let hostingView: NSHostingView<EnglishPredictionBarView>
     private let effectView: NSVisualEffectView
     private let viewModel = EnglishPredictionViewModel()
+    private var outsideClickMonitor: Any?
 
     private init() {
         let initialRect = NSRect(x: 0, y: 0, width: 220, height: 34)
@@ -154,7 +159,7 @@ final class EnglishPredictionPanelController {
         hostingView.layoutSubtreeIfNeeded()
         let contentSize = hostingView.fittingSize
         let panelSize = NSSize(
-            width: min(max(contentSize.width, 90), 560),
+            width: min(max(contentSize.width, 90), 680),
             height: max(contentSize.height, 30)
         )
 
@@ -163,13 +168,34 @@ final class EnglishPredictionPanelController {
         if !panel.isVisible {
             panel.orderFront(nil)
         }
+        installOutsideClickMonitorIfNeeded()
     }
 
     func hide() {
+        removeOutsideClickMonitor()
         viewModel.onSelectIndex = nil
         viewModel.onDismiss = nil
         if panel.isVisible {
             panel.orderOut(nil)
+        }
+    }
+
+    private func installOutsideClickMonitorIfNeeded() {
+        guard outsideClickMonitor == nil else { return }
+        outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            guard let self, self.panel.isVisible else { return }
+            if !self.panel.frame.contains(NSEvent.mouseLocation) {
+                DispatchQueue.main.async { [weak self] in
+                    self?.viewModel.onDismiss?()
+                }
+            }
+        }
+    }
+
+    private func removeOutsideClickMonitor() {
+        if let monitor = outsideClickMonitor {
+            NSEvent.removeMonitor(monitor)
+            outsideClickMonitor = nil
         }
     }
 

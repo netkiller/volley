@@ -14,6 +14,7 @@ import ApplicationServices
 import Carbon.HIToolbox
 import Combine
 import Foundation
+import IOKit.hidsystem
 import InputMethodKit
 import os
 
@@ -47,11 +48,25 @@ final class MacroExecutionManager: ObservableObject {
     private var pendingStandaloneModifierVendorID: Int = 0
     private var pendingStandaloneModifierProductID: Int = 0
 
+    /// Tracks intercepted Caps Lock presses so hardware Caps Lock stays OFF (preventing macOS's
+    /// floating blue upward-arrow Caps Lock indicator) without double-toggling on synthetic OFF events.
+    private var lastInterceptedCapsLockUptimeNs: UInt64 = 0
+    private var suppressCapsLockOffUntilNs: UInt64 = 0
+
     private var eventTap: CFMachPort? = nil
     private var runLoopSource: CFRunLoopSource? = nil
 
     /// Optional callback registered by VolleyInputController to insert text into the active IMKTextInput client.
     var activeIMKTextInserter: ((String) -> Bool)? = nil
+
+    /// Optional callback registered by VolleyInputController for direct (non-marked) English
+    /// word prediction. Returns `true` when the keyDown (e.g. Tab/Esc/Up/Down while the prediction
+    /// bar is visible) should be swallowed by the CGEventTap; returns `false` to pass through.
+    var activeEnglishPredictionKeyDownHandler: ((UInt16, NSEvent.ModifierFlags) -> Bool)? = nil
+
+    /// Optional callback registered by VolleyInputController to toggle Volley's internal
+    /// Chinese/English mode when Caps Lock is intercepted before macOS activates hardware Caps Lock.
+    var activeCapsLockInterceptHandler: (() -> Void)? = nil
 
     private init() {
         hasAccessibilityPermission = AXIsProcessTrusted()
@@ -252,6 +267,59 @@ final class MacroExecutionManager: ObservableObject {
         // While actively scanning a macro/Morse key (or within 600ms after HID scan completed) in Preferences,
         // swallow keyDown at the HID tap level so system keys never leak to macOS.
         let isInPreferencesWindow = SettingsWindowController.shared.isWindowKey
+
+        // Intercept Caps Lock (⇪, keyCode 57) before macOS keeps hardware Caps Lock ON,
+        // preventing macOS's floating blue upward-arrow Caps Lock indicator while still
+        // letting ⇪ toggle Volley's internal Chinese/English mode cleanly.
+        if type == .flagsChanged,
+           keyCode == UInt16(kVK_CapsLock),
+           !(isInPreferencesWindow && SettingsWindowController.shared.shouldSwallowEventsForScan),
+           VolleySettings.shared.capsLockBehavior != .systemDefault,
+           let capsHandler = activeCapsLockInterceptHandler {
+            let isFromMacroKeyboard: Bool
+            if !isInPreferencesWindow && VolleySettings.shared.hasAnyMacroKeyboard {
+                let km = KeyboardDeviceManager.shared
+                let connected = km.connectedKeyboards
+                let connectedIDs = Set(connected.map(\.id))
+                if let src = km.resolveKeyboardSource(forKeyCode: keyCode, isRepeat: false) {
+                    isFromMacroKeyboard = VolleySettings.shared.keyboardRole(
+                        forDeviceID: src.deviceID,
+                        vendorID: src.vendorID,
+                        productID: src.productID,
+                        connectedIDs: connectedIDs
+                    ) == .macro
+                } else {
+                    isFromMacroKeyboard = false
+                }
+            } else {
+                isFromMacroKeyboard = false
+            }
+
+            if !isFromMacroKeyboard {
+                let now = DispatchTime.now().uptimeNanoseconds
+                let capsNowOn = event.flags.contains(.maskAlphaShift)
+                if capsNowOn {
+                    // Debounce switch bounce (80ms)
+                    if now >= lastInterceptedCapsLockUptimeNs,
+                       (now - lastInterceptedCapsLockUptimeNs) < 80_000_000 {
+                        _ = Self.setSystemCapsLockState(false)
+                        return nil
+                    }
+                    lastInterceptedCapsLockUptimeNs = now
+                    suppressCapsLockOffUntilNs = now &+ 450_000_000
+                    if Self.setSystemCapsLockState(false) {
+                        DispatchQueue.main.async {
+                            capsHandler()
+                        }
+                        return nil
+                    }
+                } else if now <= suppressCapsLockOffUntilNs {
+                    // Swallow the follow-up OFF flagsChanged emitted when we reset hardware Caps Lock
+                    return nil
+                }
+            }
+        }
+
         if isInPreferencesWindow {
             pendingStandaloneModifierKeyCode = nil
             if type == .keyDown,
@@ -280,6 +348,40 @@ final class MacroExecutionManager: ObservableObject {
             // Allow live Morse key testing on Preferences window when not editing a TextField
             if !VolleySettings.shared.hasAnyMorseKeyboard || SettingsWindowController.shared.isEditingTextInPreferences {
                 return Unmanaged.passUnretained(event)
+            }
+        }
+
+        // Direct (non-marked) English prediction key interception: runs even when no macro/Morse
+        // keyboard is configured, so Tab/Esc/Up/Down work reliably in Terminal, browsers, and IDEs.
+        if type == .keyDown, let englishPredHandler = activeEnglishPredictionKeyDownHandler {
+            let isFromMacroOrMorseKeyboard: Bool
+            if !isInPreferencesWindow && (VolleySettings.shared.hasAnyMacroKeyboard || VolleySettings.shared.hasAnyMorseKeyboard) {
+                let km = KeyboardDeviceManager.shared
+                let connected = km.connectedKeyboards
+                let connectedIDs = Set(connected.map(\.id))
+                let isRep = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+                if let src = km.resolveKeyboardSource(forKeyCode: keyCode, isRepeat: isRep) {
+                    let devRole = VolleySettings.shared.keyboardRole(
+                        forDeviceID: src.deviceID,
+                        vendorID: src.vendorID,
+                        productID: src.productID,
+                        connectedIDs: connectedIDs
+                    )
+                    isFromMacroOrMorseKeyboard = (devRole == .macro || devRole == .morse)
+                } else {
+                    isFromMacroOrMorseKeyboard = false
+                }
+            } else {
+                isFromMacroOrMorseKeyboard = false
+            }
+
+            if !isFromMacroOrMorseKeyboard {
+                let mods = Self.nsModifiers(from: event.flags)
+                if englishPredHandler(keyCode, mods) {
+                    swallowedKeyCodes.insert(rawKeyCode)
+                    swallowedKeyCodes.insert(keyCode)
+                    return nil
+                }
             }
         }
 
@@ -861,6 +963,25 @@ final class MacroExecutionManager: ObservableObject {
     }
 
     // MARK: - Helpers
+
+    /// Sets the macOS kernel/hardware Caps Lock modifier lock state via IOKit (`kIOHIDCapsLockState`).
+    /// Used to keep hardware Caps Lock OFF when ⇪ is intercepted for Volley internal mode switching,
+    /// eliminating macOS's floating blue upward-arrow Caps Lock indicator.
+    @discardableResult
+    static func setSystemCapsLockState(_ enabled: Bool) -> Bool {
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(kIOHIDSystemClass))
+        guard service != 0 else { return false }
+        defer { IOObjectRelease(service) }
+
+        var connect: io_connect_t = 0
+        guard IOServiceOpen(service, mach_task_self_, UInt32(kIOHIDParamConnectType), &connect) == KERN_SUCCESS,
+              connect != 0 else {
+            return false
+        }
+        defer { IOServiceClose(connect) }
+
+        return IOHIDSetModifierLockState(connect, Int32(kIOHIDCapsLockState), enabled) == KERN_SUCCESS
+    }
 
     private func publishStatus(_ message: String, isError: Bool) {
         DispatchQueue.main.async { [weak self] in

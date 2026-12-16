@@ -36,8 +36,10 @@ final class VolleyInputController: IMKInputController {
 
     private let punctuationMapper = PunctuationMapper()
 
-    // Manual English override (via menu or optional Shift tap) when Caps Lock is OFF
+    // Manual English override (via menu, intercepted Caps Lock, or optional Shift tap) when hardware Caps Lock is OFF
     private static var manualEnglishMode: Bool = false
+    /// When true, manual English mode emits uppercase letters (for Caps Lock "大写英文" mode without hardware Caps Lock).
+    private static var manualEnglishUppercase: Bool = false
 
     // Tracks last observed Caps Lock (.capsLock) state
     private var lastCapsLockOn: Bool = false
@@ -168,7 +170,7 @@ final class VolleyInputController: IMKInputController {
     private func readContextBeforeCursor(client: IMKTextInput) -> String {
         let selected = client.selectedRange()
         if selected.location != NSNotFound && selected.location > 0 && selected.length == 0 {
-            let maxLookback = 80
+            let maxLookback = 200
             let start = max(0, selected.location - maxLookback)
             let length = selected.location - start
             if length > 0,
@@ -253,7 +255,8 @@ final class VolleyInputController: IMKInputController {
                 guard let suggestion = CompletionEngine.sanitize(
                     rawOutput: response.text,
                     context: usableContext,
-                    maxChars: maxChars
+                    maxChars: maxChars,
+                    tokenProbabilities: response.tokenProbabilities
                 ) else {
                     return
                 }
@@ -341,7 +344,10 @@ final class VolleyInputController: IMKInputController {
         let pred = activeEnglishPredictions[index]
         let wasMarked = englishWordIsMarked
         dismissEnglishPredictions(clearBuffer: true)
-        insertCommittedText(wasMarked ? pred.word : pred.completionSuffix, client: client)
+        let textToInsert = wasMarked ? pred.word : pred.completionSuffix
+        if !textToInsert.isEmpty {
+            insertCommittedText(textToInsert, client: client)
+        }
         let settings = VolleySettings.shared
         if settings.enableUserLearning && !IsSecureEventInputEnabled() {
             VolleyEngineProvider.shared.englishPredictor?.recordWordCommit(
@@ -349,6 +355,167 @@ final class VolleyInputController: IMKInputController {
                 isAcceptedPrediction: true,
                 allowNewWord: settings.enableAutoLearnPhrase
             )
+        }
+    }
+
+    /// Maps macOS ANSI top-row digit keys 1–5 to 0-based English prediction indices.
+    private static func englishPredictionDigitIndex(forKeyCode keyCode: UInt16) -> Int? {
+        switch keyCode {
+        case 18: return 0 // 1
+        case 19: return 1 // 2
+        case 20: return 2 // 3
+        case 21: return 3 // 4
+        case 23: return 4 // 5
+        default: return nil
+        }
+    }
+
+    private func acceptEnglishPredictionFromTap(at index: Int) {
+        guard index >= 0 && index < activeEnglishPredictions.count else { return }
+        let pred = activeEnglishPredictions[index]
+        dismissEnglishPredictions(clearBuffer: true)
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let activeClient = self.client() else { return }
+            if !pred.completionSuffix.isEmpty {
+                self.insertCommittedText(pred.completionSuffix, client: activeClient)
+            }
+            let settings = VolleySettings.shared
+            if settings.enableUserLearning && !IsSecureEventInputEnabled() {
+                VolleyEngineProvider.shared.englishPredictor?.recordWordCommit(
+                    pred.word,
+                    isAcceptedPrediction: true,
+                    allowNewWord: settings.enableAutoLearnPhrase
+                )
+            }
+        }
+    }
+
+    /// Global CGEventTap handler for:
+    /// 1) Direct (non-marked) English word prediction (Tab/Esc/Up/Down while bar is visible)
+    /// 2) Local AI continuation capsule (Accept key / Esc while visible) and stale-context reset
+    ///    on Return/arrows/shortcuts in apps like WeChat/Chrome/VS Code that don't forward them to IMK.
+    private func handleDirectEnglishPredictionTapKeyDown(keyCode: UInt16, modifiers: NSEvent.ModifierFlags) -> Bool {
+        let hasCmdCtrlOpt = !modifiers.intersection([.command, .control, .option]).isEmpty
+        let hasShift = modifiers.contains(.shift)
+
+        // 1. Active AI continuation capsule interception
+        if let suggestion = activeCompletionText, !suggestion.isEmpty {
+            let acceptKeyCode = VolleySettings.shared.llmAcceptKey.keyCode
+            if !hasCmdCtrlOpt && !hasShift && keyCode == acceptKeyCode {
+                dismissAICompletion()
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, let activeClient = self.client() else { return }
+                    self.insertCommittedText(suggestion, client: activeClient)
+                    self.completionContextBuffer.append(suggestion)
+                }
+                return true
+            }
+            if !hasCmdCtrlOpt && keyCode == 53 { // Esc dismisses AI capsule
+                dismissAICompletion()
+                return true
+            }
+            // Any other key cancels the stale AI capsule (and resets context on Return/arrows/shortcuts)
+            dismissAICompletion()
+        }
+
+        // Keep fallback AI context buffer clean across Return / navigation / shortcuts even when IMK doesn't see them
+        if !completionContextBuffer.text.isEmpty {
+            if hasCmdCtrlOpt || keyCode == 36 || keyCode == 76
+                || keyCode == 123 || keyCode == 124 || keyCode == 125 || keyCode == 126
+                || keyCode == 115 || keyCode == 119 || keyCode == 116 || keyCode == 121 {
+                completionContextBuffer.clear()
+            }
+        }
+
+        // 2. Direct (non-marked) English word prediction
+        guard !englishWordBuffer.isEmpty || !activeEnglishPredictions.isEmpty else {
+            return false
+        }
+
+        if hasCmdCtrlOpt {
+            dismissEnglishPredictions(clearBuffer: true)
+            return false
+        }
+
+        // Top-row number keys 1–5 (without Shift/Cmd/Ctrl/Opt) select the corresponding English prediction directly
+        if !hasShift,
+           !activeEnglishPredictions.isEmpty,
+           let digitIdx = Self.englishPredictionDigitIndex(forKeyCode: keyCode),
+           digitIdx < activeEnglishPredictions.count {
+            acceptEnglishPredictionFromTap(at: digitIdx)
+            return true
+        }
+
+        switch keyCode {
+        case 48: // Tab -> append completion suffix without jumping focus in browsers/IDEs/Terminal
+            if !hasShift && !activeEnglishPredictions.isEmpty {
+                let idx = min(max(highlightedEnglishIndex, 0), activeEnglishPredictions.count - 1)
+                acceptEnglishPredictionFromTap(at: idx)
+                return true
+            }
+            dismissEnglishPredictions(clearBuffer: true)
+            return false
+
+        case 53: // Esc -> close prediction bar while keeping already-committed letters untouched
+            if !activeEnglishPredictions.isEmpty {
+                dismissEnglishPredictions(clearBuffer: true)
+                return true
+            }
+            dismissEnglishPredictions(clearBuffer: true)
+            return false
+
+        case 125: // Down Arrow -> highlight next prediction
+            if !hasShift && !activeEnglishPredictions.isEmpty {
+                highlightedEnglishIndex = (highlightedEnglishIndex + 1) % activeEnglishPredictions.count
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, let activeClient = self.client() else { return }
+                    self.showEnglishPredictionPanel(client: activeClient)
+                }
+                return true
+            }
+            dismissEnglishPredictions(clearBuffer: true)
+            return false
+
+        case 126: // Up Arrow -> highlight previous prediction
+            if !hasShift && !activeEnglishPredictions.isEmpty {
+                highlightedEnglishIndex = (highlightedEnglishIndex - 1 + activeEnglishPredictions.count) % activeEnglishPredictions.count
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, let activeClient = self.client() else { return }
+                    self.showEnglishPredictionPanel(client: activeClient)
+                }
+                return true
+            }
+            dismissEnglishPredictions(clearBuffer: true)
+            return false
+
+        case 51: // Backspace -> let app delete character natively, mutate buffer synchronously to avoid typing races
+            if !englishWordBuffer.isEmpty {
+                englishWordBuffer.removeLast()
+            }
+            if englishWordBuffer.count >= 2 {
+                let expectedBuffer = englishWordBuffer
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.015) { [weak self] in
+                    guard let self,
+                          self.englishWordBuffer == expectedBuffer,
+                          let activeClient = self.client() else { return }
+                    self.refreshEnglishPredictions(client: activeClient)
+                }
+            } else {
+                dismissEnglishPredictions(clearBuffer: englishWordBuffer.isEmpty)
+            }
+            return false
+
+        case 49, 36, 76: // Space / Return / Keypad Enter -> learn completed word, hide bar, pass through
+            recordCompletedEnglishWordIfEligible()
+            dismissEnglishPredictions(clearBuffer: true)
+            return false
+
+        case 123, 124, 115, 119, 116, 121, 117: // Cursor movement / Forward Delete -> hide bar, pass through
+            dismissEnglishPredictions(clearBuffer: true)
+            return false
+
+        default:
+            return false
         }
     }
 
@@ -422,6 +589,14 @@ final class VolleyInputController: IMKInputController {
             self.completionContextBuffer.append(text)
             return true
         }
+        MacroExecutionManager.shared.activeEnglishPredictionKeyDownHandler = { [weak self] keyCode, modifiers in
+            guard let self else { return false }
+            return self.handleDirectEnglishPredictionTapKeyDown(keyCode: keyCode, modifiers: modifiers)
+        }
+        MacroExecutionManager.shared.activeCapsLockInterceptHandler = { [weak self] in
+            guard let self else { return }
+            self.toggleModeFromInterceptedCapsLock(client: self.client())
+        }
 
         MorseKeyerManager.shared.activeIMKMarkedTextUpdater = { [weak self] marked in
             guard let self, let activeClient = self.client() as? IMKTextInput else {
@@ -446,6 +621,8 @@ final class VolleyInputController: IMKInputController {
 
     override func deactivateServer(_ sender: Any!) {
         MacroExecutionManager.shared.activeIMKTextInserter = nil
+        MacroExecutionManager.shared.activeEnglishPredictionKeyDownHandler = nil
+        MacroExecutionManager.shared.activeCapsLockInterceptHandler = nil
         MorseKeyerManager.shared.activeIMKMarkedTextUpdater = nil
         MorseKeyerManager.shared.activeIMKCommitText = nil
         MorseKeyerManager.shared.activeIMKClearMarkedText = nil
@@ -710,6 +887,7 @@ final class VolleyInputController: IMKInputController {
 
             if switchedFromOtherKeyboard && (previousRole == .english || previousRole == .macro) {
                 Self.manualEnglishMode = false
+                Self.manualEnglishUppercase = false
                 commitMarkedEnglishWordIfNeeded(client: textClient, recordForLearning: true)
                 if !capsOn && settings.showModeHUD {
                     ModeIndicatorHUD.shared.show(modeText: "中", near: currentCursorRect(for: textClient))
@@ -806,6 +984,7 @@ final class VolleyInputController: IMKInputController {
                     }
                 } else {
                     Self.manualEnglishMode = false
+                    Self.manualEnglishUppercase = false
                     commitMarkedEnglishWordIfNeeded(client: client, recordForLearning: true)
                     if VolleySettings.shared.showModeHUD {
                         ModeIndicatorHUD.shared.show(modeText: "中", near: currentCursorRect(for: client))
@@ -844,68 +1023,83 @@ final class VolleyInputController: IMKInputController {
         let keyCode = event.keyCode
         let hasShift = event.modifierFlags.contains(.shift)
         let shouldOverrideToLower = capsOn && (settings.capsLockBehavior == .switchToLowercaseEnglish)
+        let shouldOverrideToUpper = !capsOn && Self.manualEnglishMode && Self.manualEnglishUppercase
         let predictionActive = settings.enableEnglishPrediction && !IsSecureEventInputEnabled()
 
-        // If prediction was disabled while a marked word was still active, commit it cleanly first
-        if !predictionActive && englishWordIsMarked {
-            commitMarkedEnglishWordIfNeeded(client: client, recordForLearning: false)
+        // Direct-commit English prediction (no markedText / no underline):
+        // Typed letters are inserted immediately; Tab/Esc/Up/Down act on the floating bar
+        // (via CGEventTap when Accessibility is enabled, with IMK fallback here).
+        if !predictionActive && (!englishWordBuffer.isEmpty || !activeEnglishPredictions.isEmpty) {
+            dismissEnglishPredictions(clearBuffer: true)
         }
 
-        // MARK: Active marked English word (hasMarkedText == true -> macOS guarantees Tab/Esc/Return/Backspace arrive here!)
-        if englishWordIsMarked {
+        if !englishWordBuffer.isEmpty || !activeEnglishPredictions.isEmpty {
+            // IMK fallback for top-row 1–5 selection when CGEventTap is inactive
+            if !hasShift,
+               !activeEnglishPredictions.isEmpty,
+               let digitIdx = Self.englishPredictionDigitIndex(forKeyCode: keyCode),
+               digitIdx < activeEnglishPredictions.count {
+                acceptEnglishPrediction(at: digitIdx, client: client)
+                return true
+            }
+
             switch keyCode {
-            case 48: // Tab -> accept highlighted prediction if visible; otherwise commit and pass Tab through
+            case 48: // Tab -> append highlighted completion suffix (IMK fallback when CGEventTap is inactive)
                 if !hasShift && !activeEnglishPredictions.isEmpty {
                     acceptEnglishPrediction(at: highlightedEnglishIndex, client: client)
                     return true
                 }
-                commitMarkedEnglishWordIfNeeded(client: client, recordForLearning: true)
+                dismissEnglishPredictions(clearBuffer: true)
                 return false
 
-            case 53: // Esc -> keep typed letters, remove underline, dismiss predictions
-                commitMarkedEnglishWordIfNeeded(client: client, recordForLearning: false)
-                return true
-
-            case 51: // Backspace -> delete last character from marked English word
-                if !englishWordBuffer.isEmpty {
-                    englishWordBuffer.removeLast()
-                }
-                if englishWordBuffer.isEmpty {
-                    dismissEnglishPredictions(clearBuffer: true)
-                    clearMarkedText(client: client)
-                } else {
-                    setMarkedText(englishWordBuffer, client: client)
-                    refreshEnglishPredictions(client: client)
-                }
-                return true
-
-            case 125: // Down Arrow -> next English prediction when bar is visible
+            case 53: // Esc -> hide prediction bar while keeping committed letters intact
                 if !activeEnglishPredictions.isEmpty {
+                    dismissEnglishPredictions(clearBuffer: true)
+                    return true
+                }
+                dismissEnglishPredictions(clearBuffer: true)
+                return false
+
+            case 51: // Backspace -> let app delete natively; sync buffer here only when CGEventTap is inactive
+                if !MacroExecutionManager.shared.isEventTapActive {
+                    if !englishWordBuffer.isEmpty {
+                        englishWordBuffer.removeLast()
+                    }
+                    if englishWordBuffer.count >= 2 {
+                        let expectedBuffer = englishWordBuffer
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.015) { [weak self] in
+                            guard let self,
+                                  self.englishWordBuffer == expectedBuffer,
+                                  let activeClient = self.client() else { return }
+                            self.refreshEnglishPredictions(client: activeClient)
+                        }
+                    } else {
+                        dismissEnglishPredictions(clearBuffer: englishWordBuffer.isEmpty)
+                    }
+                }
+                return false
+
+            case 125: // Down Arrow -> next prediction (IMK fallback)
+                if !hasShift && !activeEnglishPredictions.isEmpty {
                     highlightedEnglishIndex = (highlightedEnglishIndex + 1) % activeEnglishPredictions.count
                     showEnglishPredictionPanel(client: client)
                     return true
                 }
-                commitMarkedEnglishWordIfNeeded(client: client, recordForLearning: false)
+                dismissEnglishPredictions(clearBuffer: true)
                 return false
 
-            case 126: // Up Arrow -> previous English prediction when bar is visible
-                if !activeEnglishPredictions.isEmpty {
+            case 126: // Up Arrow -> previous prediction (IMK fallback)
+                if !hasShift && !activeEnglishPredictions.isEmpty {
                     highlightedEnglishIndex = (highlightedEnglishIndex - 1 + activeEnglishPredictions.count) % activeEnglishPredictions.count
                     showEnglishPredictionPanel(client: client)
                     return true
                 }
-                commitMarkedEnglishWordIfNeeded(client: client, recordForLearning: false)
+                dismissEnglishPredictions(clearBuffer: true)
                 return false
 
-            case 49: // Space -> atomically commit word + space and learn word
+            case 49, 36, 76: // Space / Return / Keypad Enter -> learn word, hide bar, pass straight through
                 recordCompletedEnglishWordIfEligible()
-                let committed = englishWordBuffer + " "
                 dismissEnglishPredictions(clearBuffer: true)
-                insertCommittedText(committed, client: client)
-                return true
-
-            case 36, 76: // Return / Enter -> commit word, learn it, and let app execute Return/submit
-                commitMarkedEnglishWordIfNeeded(client: client, recordForLearning: true)
                 return false
 
             default:
@@ -918,47 +1112,56 @@ final class VolleyInputController: IMKInputController {
             let outputChar: String
             if shouldOverrideToLower {
                 outputChar = hasShift ? String(ch).uppercased() : String(ch).lowercased()
+            } else if shouldOverrideToUpper {
+                outputChar = hasShift ? String(ch).lowercased() : String(ch).uppercased()
             } else {
                 outputChar = String(ch)
             }
 
             if predictionActive {
-                if englishWordBuffer.count >= 28 {
-                    let committed = englishWordBuffer + outputChar
+                // Commit immediately without underline so user never needs Space/Enter just to accept raw letters
+                insertCommittedText(outputChar, client: client)
+                if englishWordBuffer.count >= 40 {
                     dismissEnglishPredictions(clearBuffer: true)
-                    insertCommittedText(committed, client: client)
                     return true
                 }
                 englishWordBuffer.append(outputChar)
-                englishWordIsMarked = true
-                setMarkedText(englishWordBuffer, client: client)
                 refreshEnglishPredictions(client: client)
                 return true
             }
 
-            // Prediction OFF or password field: direct English typing without markedText
-            if shouldOverrideToLower {
+            // Prediction OFF or password field: direct English typing
+            if shouldOverrideToLower || shouldOverrideToUpper {
                 insertCommittedText(outputChar, client: client)
                 return true
             }
             return false
         }
 
-        // Non-letter key while an English word is marked
-        if englishWordIsMarked {
+        // Allow code/CLI joiners (`_`, `-`, `.`, `:`) to continue the English prediction buffer
+        // ONLY when an enabled technical/developer lexicon actually matches the extended prefix
+        // (e.g. `fmt.` -> `fmt.Println`, `std:` -> `std::vector`, `ssh-` -> `ssh-keygen`, `__` -> `__init__`).
+        if predictionActive,
+           let chars = event.characters, chars.count == 1, let ch = chars.first,
+           (ch == "_" || ch == "-" || ch == "." || ch == ":"),
+           (!englishWordBuffer.isEmpty || ch == "_"),
+           englishWordBuffer.count < 40,
+           let predictor = VolleyEngineProvider.shared.englishPredictor {
+            let candidate = englishWordBuffer + String(ch)
+            if candidate == "_" || predictor.hasDomainPrefixMatch(for: candidate) {
+                insertCommittedText(String(ch), client: client)
+                englishWordBuffer = candidate
+                refreshEnglishPredictions(client: client)
+                return true
+            }
+        }
+
+        // Non-letter key while tracking an English word: learn on boundary, hide bar, pass straight through
+        if !englishWordBuffer.isEmpty || !activeEnglishPredictions.isEmpty {
             if isEnglishWordBoundaryKey(keyCode: keyCode, characters: event.characters) {
                 recordCompletedEnglishWordIfEligible()
             }
-            if let chars = event.characters,
-               !chars.isEmpty,
-               chars.allSatisfy({ $0.isASCII && !$0.isNewline && ($0.asciiValue ?? 0) >= 32 && ($0.asciiValue ?? 0) < 127 }) {
-                let committed = englishWordBuffer + chars
-                dismissEnglishPredictions(clearBuffer: true)
-                insertCommittedText(committed, client: client)
-                return true
-            }
-            commitMarkedEnglishWordIfNeeded(client: client, recordForLearning: false)
-            return false
+            dismissEnglishPredictions(clearBuffer: true)
         }
 
         return false
@@ -985,6 +1188,37 @@ final class VolleyInputController: IMKInputController {
         CandidatePanelController.shared.hide()
     }
 
+    private func toggleModeFromInterceptedCapsLock(client: IMKTextInput?) {
+        shiftPressedAlone = false
+        clearChordTracking()
+        dismissAICompletion()
+        commitMarkedEnglishWordIfNeeded(client: client, recordForLearning: Self.manualEnglishMode)
+        if !Self.manualEnglishMode, let session, let client {
+            flushPendingLeadingSemicolon(session: session, client: client)
+            if session.isComposing {
+                handlePendingCompositionOnSwitchToEnglish(session: session, client: client)
+            }
+        }
+
+        Self.manualEnglishMode.toggle()
+        if Self.manualEnglishMode {
+            Self.manualEnglishUppercase = (VolleySettings.shared.capsLockBehavior == .switchToUppercaseEnglish)
+        } else {
+            Self.manualEnglishUppercase = false
+        }
+
+        if VolleySettings.shared.showModeHUD {
+            let modeBadge: String
+            if !Self.manualEnglishMode {
+                modeBadge = "中"
+            } else {
+                modeBadge = Self.manualEnglishUppercase ? "A" : "英"
+            }
+            let cursor = client.map { currentCursorRect(for: $0) } ?? .zero
+            ModeIndicatorHUD.shared.show(modeText: modeBadge, near: cursor)
+        }
+    }
+
     private func toggleManualChineseEnglishMode(client: IMKTextInput?) {
         clearChordTracking()
         dismissAICompletion()
@@ -997,6 +1231,7 @@ final class VolleyInputController: IMKInputController {
         }
 
         Self.manualEnglishMode.toggle()
+        Self.manualEnglishUppercase = false
         if VolleySettings.shared.showModeHUD {
             let modeBadge = Self.manualEnglishMode ? "英" : "中"
             let cursor = client.map { currentCursorRect(for: $0) } ?? .zero

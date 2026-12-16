@@ -14,7 +14,7 @@ final class CompletionContextBuffer {
     private var buffer: String = ""
     private let capacity: Int
 
-    init(capacity: Int = 120) {
+    init(capacity: Int = 200) {
         self.capacity = max(32, capacity)
     }
 
@@ -58,17 +58,27 @@ enum CompletionEngine {
         "<|assistant|>"
     ]
 
-    private static let sentenceEndPunctuation: Set<Character> = ["。", "！", "？", "!", "?"]
+    private static let sentenceEndPunctuation: Set<Character> = ["。", "！", "？", "!", "?", "…"]
     private static let clausePunctuation: Set<Character> = ["，", "；", "：", ",", ";", "、"]
     private static let danglingOpeners: Set<Character> = ["（", "(", "《", "「", "『", "“", "‘", "[", "【", "—", "·"]
+    private static let danglingTrailingParticles: Set<Character> = [
+        "的", "地", "得", "和", "与", "及", "或", "把", "被", "将", "在", "于", "对", "向", "从", "为", "以", "之",
+        "、", "：", ":"
+    ]
     private static let metaPrefixes: [String] = [
         "续写：", "续写:", "补全：", "补全:", "回答：", "回答:",
         "输出：", "输出:", "Assistant:", "AI:", "```"
     ]
 
+    /// Default confidence thresholds for suppressing off-topic hallucinations on small local LLMs.
+    static let defaultMinFirstTokenProb: Double = 0.28
+    static let defaultMinContinuationTokenProb: Double = 0.22
+    static let defaultMinMeanTokenProb: Double = 0.32
+
     /// Extracts a clean, recent Chinese context window suitable for continuation.
-    /// Returns `nil` when context is too short (< 2 Han characters) or looks like code/URLs.
-    static func extractUsableContext(from rawText: String, maxChars: Int = 80) -> String? {
+    /// Returns `nil` when context is too short (< 4 Han characters), ends a completed sentence,
+    /// or looks like code/URLs.
+    static func extractUsableContext(from rawText: String, maxChars: Int = 200) -> String? {
         guard !rawText.isEmpty else { return nil }
 
         // Only look at the current paragraph after the last newline
@@ -83,17 +93,24 @@ enum CompletionEngine {
         let window = String(trimmedStart.suffix(maxChars))
         guard !window.isEmpty else { return nil }
 
+        // Do not invent a brand-new topic after the user has already finished a sentence
+        let trimmedEnd = window.trimmingCharacters(in: .whitespaces)
+        if let lastChar = trimmedEnd.last, sentenceEndPunctuation.contains(lastChar) {
+            return nil
+        }
+
         // Avoid triggering inside URLs or email addresses
         let lower = window.lowercased()
         if lower.hasSuffix("http://") || lower.hasSuffix("https://") || lower.hasSuffix("www.") {
             return nil
         }
 
-        // Require at least 2 CJK Unified Ideographs so we don't fire on stray symbols or numbers
+        // Require at least 4 CJK Unified Ideographs so tiny models have enough topic signal
+        // instead of guessing random high-frequency web topics on 2-3 character fragments.
         let hanCount = window.unicodeScalars.reduce(0) { count, scalar in
             count + (isHanScalar(scalar) ? 1 : 0)
         }
-        guard hanCount >= 2 else { return nil }
+        guard hanCount >= 4 else { return nil }
 
         return window
     }
@@ -112,12 +129,36 @@ enum CompletionEngine {
         return max(10, min(40, Int(Double(maxChars) * 1.7) + 4))
     }
 
-    /// Sanitizes and cleanly truncates raw LLM continuation output.
-    /// Returns `nil` if the output is empty, repetitive, or unsuitable for inline display.
-    static func sanitize(rawOutput: String, context: String, maxChars: Int) -> String? {
+    /// Sanitizes, confidence-filters, and cleanly truncates raw LLM continuation output.
+    /// Returns `nil` if the output is empty, low-confidence, repetitive, or unsuitable for inline display.
+    static func sanitize(
+        rawOutput: String,
+        context: String,
+        maxChars: Int,
+        tokenProbabilities: [LLMTokenProb] = [],
+        minFirstTokenProb: Double = defaultMinFirstTokenProb,
+        minContinuationTokenProb: Double = defaultMinContinuationTokenProb,
+        minMeanTokenProb: Double = defaultMinMeanTokenProb
+    ) -> String? {
         guard !rawOutput.isEmpty else { return nil }
 
-        var text = stripThinkingBlocks(rawOutput)
+        var workingText = rawOutput
+        var cutAtConfidenceCliff = false
+
+        if !tokenProbabilities.isEmpty {
+            guard let filtered = filterByTokenConfidence(
+                tokenProbabilities: tokenProbabilities,
+                minFirstTokenProb: minFirstTokenProb,
+                minContinuationTokenProb: minContinuationTokenProb,
+                minMeanTokenProb: minMeanTokenProb
+            ) else {
+                return nil
+            }
+            workingText = filtered.text
+            cutAtConfidenceCliff = filtered.didHitConfidenceCliff
+        }
+
+        var text = stripThinkingBlocks(workingText)
 
         // Remove any leaked special tokens
         for token in defaultStopSequences where token.count > 1 {
@@ -175,11 +216,18 @@ enum CompletionEngine {
             result.removeLast()
         }
 
-        // Must have at least 1 meaningful character (Han or alphanumeric)
+        // When truncated mid-clause at a confidence cliff, trim trailing dangling particles (e.g. "公司的" -> "公司")
+        if cutAtConfidenceCliff {
+            while let last = result.last, danglingTrailingParticles.contains(last) {
+                result.removeLast()
+            }
+        }
+
+        // Must have at least 2 meaningful characters (Han or alphanumeric) — 1-char completions are noise
         let meaningfulCount = result.unicodeScalars.reduce(0) { count, scalar in
             count + ((isHanScalar(scalar) || CharacterSet.alphanumerics.contains(scalar)) ? 1 : 0)
         }
-        guard meaningfulCount >= 1 else { return nil }
+        guard meaningfulCount >= 2 else { return nil }
 
         // Reject obvious degenerate repetition (e.g. "的的的的" or "哈哈哈哈")
         if isDegenerateRepetition(result) {
@@ -187,6 +235,104 @@ enum CompletionEngine {
         }
 
         return result
+    }
+
+    // MARK: - Token Confidence Cliff Gating
+
+    private struct ConfidenceFilterResult {
+        let text: String
+        let didHitConfidenceCliff: Bool
+    }
+
+    /// Walks generated tokens in order and stops right before the first low-confidence token
+    /// ("confidence cliff"), preventing small models from fabricating off-topic nouns after a
+    /// natural high-confidence connector phrase.
+    private static func filterByTokenConfidence(
+        tokenProbabilities: [LLMTokenProb],
+        minFirstTokenProb: Double,
+        minContinuationTokenProb: Double,
+        minMeanTokenProb: Double
+    ) -> ConfidenceFilterResult? {
+        var acceptedText = ""
+        var logProbSum = 0.0
+        var contentTokenCount = 0
+        var didHitCliff = false
+
+        for item in tokenProbabilities {
+            let tok = item.token
+            if tok.isEmpty { continue }
+
+            // Stop at newline or leaked special control tokens
+            if tok.contains("\n") || tok.contains("\r") || tok.contains("<|") || tok == "</s>" {
+                break
+            }
+
+            // Skip broken partial-byte UTF-8 tokens cleanly instead of emitting replacement characters
+            if tok.contains("\u{FFFD}") {
+                didHitCliff = true
+                break
+            }
+
+            let trimmed = tok.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty {
+                if !acceptedText.isEmpty {
+                    acceptedText.append(tok)
+                }
+                continue
+            }
+
+            let isPurePunct = trimmed.allSatisfy { ch in
+                sentenceEndPunctuation.contains(ch) || clausePunctuation.contains(ch)
+            }
+
+            let prob = item.probability
+            if contentTokenCount == 0 {
+                // First token must be confident; if the model is unsure right away, stay silent
+                if isPurePunct {
+                    if prob < 0.25 {
+                        return nil
+                    }
+                    acceptedText.append(tok)
+                    continue
+                }
+                guard prob >= minFirstTokenProb else {
+                    return nil
+                }
+                acceptedText.append(tok)
+                logProbSum += log(max(prob, 1e-6))
+                contentTokenCount += 1
+            } else {
+                if isPurePunct {
+                    if prob < 0.15 {
+                        didHitCliff = true
+                        break
+                    }
+                    acceptedText.append(tok)
+                    if trimmed.contains(where: { sentenceEndPunctuation.contains($0) }) {
+                        break
+                    }
+                    continue
+                }
+                if prob < minContinuationTokenProb {
+                    didHitCliff = true
+                    break
+                }
+                acceptedText.append(tok)
+                logProbSum += log(max(prob, 1e-6))
+                contentTokenCount += 1
+            }
+        }
+
+        guard contentTokenCount > 0, !acceptedText.isEmpty else {
+            return nil
+        }
+
+        let geometricMeanProb = exp(logProbSum / Double(contentTokenCount))
+        guard geometricMeanProb >= minMeanTokenProb else {
+            return nil
+        }
+
+        return ConfidenceFilterResult(text: acceptedText, didHitConfidenceCliff: didHitCliff)
     }
 
     // MARK: - Helpers

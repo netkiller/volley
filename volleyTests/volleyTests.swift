@@ -345,8 +345,8 @@ struct volleyTests {
     }
 
     @Test func testLLMModelCatalogAndCompletionEngine() throws {
-        // 1. Verify all 4 preset models produce valid mirror & official URLs
-        #expect(LLMModelCatalog.presets.count == 4)
+        // 1. Verify all 5 preset models produce valid mirror & official URLs
+        #expect(LLMModelCatalog.presets.count == 5)
         for preset in LLMModelCatalog.presets {
             let msURL = LLMModelCatalog.downloadURL(for: preset, mirror: .modelScope)
             let mirrorURL = LLMModelCatalog.downloadURL(for: preset, mirror: .hfMirror)
@@ -358,10 +358,13 @@ struct volleyTests {
             #expect(LLMModelCatalog.downloadCandidateURLs(for: preset, primaryMirror: .modelScope).count >= 2)
         }
 
-        // 2. Context extraction requires >= 2 Han chars and isolates current line
+        // 2. Context extraction requires >= 4 Han chars, rejects finished sentences, and isolates current line
         #expect(CompletionEngine.extractUsableContext(from: "") == nil)
         #expect(CompletionEngine.extractUsableContext(from: "好") == nil)
+        #expect(CompletionEngine.extractUsableContext(from: "关于这") == nil)
         #expect(CompletionEngine.extractUsableContext(from: "12345") == nil)
+        #expect(CompletionEngine.extractUsableContext(from: "今天天气非常好。") == nil)
+        #expect(CompletionEngine.extractUsableContext(from: "你觉得怎么样？") == nil)
         #expect(CompletionEngine.extractUsableContext(from: "第一行\n今天下午的会议") == "今天下午的会议")
 
         // 3. Output sanitization: strips <think>, stops at newline, strips echoed tail, stops at sentence end
@@ -380,11 +383,54 @@ struct volleyTests {
         )
         #expect(s2 == "将于三点开始，")
 
-        // Rejects degenerate repetition and punctuation-only output
-        #expect(CompletionEngine.sanitize(rawOutput: "的的的的的", context: "你好", maxChars: 12) == nil)
-        #expect(CompletionEngine.sanitize(rawOutput: "。。。", context: "你好", maxChars: 12) == nil)
+        // Rejects degenerate repetition, 1-char noise, and punctuation-only output
+        #expect(CompletionEngine.sanitize(rawOutput: "的的的的的", context: "你好世界", maxChars: 12) == nil)
+        #expect(CompletionEngine.sanitize(rawOutput: "。。。", context: "你好世界", maxChars: 12) == nil)
+        #expect(CompletionEngine.sanitize(rawOutput: "的", context: "你好世界", maxChars: 12) == nil)
 
-        // 4. Context ring buffer tracks commits, backspace, and newline reset
+        // 4. Confidence cliff filtering suppresses low-confidence off-topic hallucinations (e.g. finance)
+        let lowConfidenceHallucination: [LLMTokenProb] = [
+            LLMTokenProb(token: "公司", probability: 0.11),
+            LLMTokenProb(token: "财务", probability: 0.06),
+            LLMTokenProb(token: "报表", probability: 0.42)
+        ]
+        #expect(
+            CompletionEngine.sanitize(
+                rawOutput: "公司财务报表",
+                context: "今天我们聊一下",
+                maxChars: 12,
+                tokenProbabilities: lowConfidenceHallucination
+            ) == nil
+        )
+
+        // Cuts cleanly right before the low-confidence cliff and strips trailing dangling particle "的"
+        let cliffTokens: [LLMTokenProb] = [
+            LLMTokenProb(token: "讨论", probability: 0.72),
+            LLMTokenProb(token: "一下", probability: 0.56),
+            LLMTokenProb(token: "的", probability: 0.38),
+            LLMTokenProb(token: "财务", probability: 0.05),
+            LLMTokenProb(token: "预算", probability: 0.48)
+        ]
+        let cliffSanitized = CompletionEngine.sanitize(
+            rawOutput: "讨论一下的财务预算",
+            context: "今天下午的会议主要",
+            maxChars: 12,
+            tokenProbabilities: cliffTokens
+        )
+        #expect(cliffSanitized == "讨论一下")
+
+        // Parses llama-server completion_probabilities in both logprob and prob formats
+        let parsedProbs = LocalLLMServerManager.parseTokenProbabilities(from: [
+            ["token": "讨论", "logprob": log(0.75)],
+            ["token": "一下", "prob": 0.55]
+        ])
+        #expect(parsedProbs.count == 2)
+        #expect(parsedProbs[0].token == "讨论")
+        #expect(abs(parsedProbs[0].probability - 0.75) < 0.001)
+        #expect(parsedProbs[1].token == "一下")
+        #expect(abs(parsedProbs[1].probability - 0.55) < 0.001)
+
+        // 5. Context ring buffer tracks commits, backspace, and newline reset
         let buffer = CompletionContextBuffer(capacity: 32)
         buffer.append("你好")
         buffer.append("世界")
@@ -914,5 +960,110 @@ struct volleyTests {
         }
         let rebuilt = boundaryChunks.map { String(decoding: $0, as: UTF16.self) }.joined()
         #expect(rebuilt == boundaryTest)
+
+        // 3. Editing an existing macro updates it in place (including rebinding its key without duplicates)
+        let suiteName = "volley.macro.edit.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let kbd = try #require(KeyboardDeviceManager.buildFilteredDeviceInfo(
+            primaryUsagePage: 1, primaryUsage: 6,
+            product: "Macro KB", manufacturer: "Volley",
+            vendorID: 0x258A, productID: 0x002A, locationID: 0x140000,
+            serial: "", transport: "USB", isBuiltIn: false
+        ))
+        let settings = VolleySettings(defaults: defaults)
+        settings.setKeyboardRole(.macro, for: kbd)
+
+        let m1 = KeyboardMacro(keyCode: 89, hidUsage: 0x5F, modifierRawValue: 0, keyDisplayName: "小键盘 7", actionType: .insertText, outputText: "旧文本")
+        let m2 = KeyboardMacro(keyCode: 91, hidUsage: 0x60, modifierRawValue: 0, keyDisplayName: "小键盘 8", actionType: .insertText, outputText: "另一条")
+        settings.addOrUpdateMacro(m1, for: kbd)
+        settings.addOrUpdateMacro(m2, for: kbd)
+        #expect(settings.macros(forDeviceID: kbd.id).count == 2)
+
+        // Edit m1: change trigger key to 小键盘 9 (92) and content to emoji text
+        var editedM1 = m1
+        editedM1.keyCode = 92
+        editedM1.hidUsage = 0x61
+        editedM1.keyDisplayName = "小键盘 9"
+        editedM1.outputText = "新文本🚀😀"
+        settings.addOrUpdateMacro(editedM1, for: kbd)
+
+        let updatedMacros = settings.macros(forDeviceID: kbd.id)
+        #expect(updatedMacros.count == 2)
+        #expect(updatedMacros[0].id == m1.id)
+        #expect(updatedMacros[0].keyCode == 92)
+        #expect(updatedMacros[0].outputText == "新文本🚀😀")
+        // Old trigger key 89 no longer matches
+        #expect(settings.matchingMacro(forDeviceID: kbd.id, keyCode: 89, hidUsage: 0x5F, modifiers: []) == nil)
+        #expect(settings.matchingMacro(forDeviceID: kbd.id, keyCode: 92, hidUsage: 0x61, modifiers: [])?.outputText == "新文本🚀😀")
+    }
+
+    @Test func testEnglishDeveloperLexiconPacksAndCodePrediction() throws {
+        let suiteName = "volley.enlex.test.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let predictor = EnglishWordPredictor(wordListContent: "system\nsystems\nselect\nselected\npublic\nprint\narray\n")
+        let manager = EnglishLexiconManager(defaults: defaults)
+        manager.attach(predictor: predictor)
+
+        // 1. All 10 built-in developer/technical packs exist and have substantial terms
+        #expect(manager.builtInPacks.count == 10)
+        #expect(manager.builtInPacks.allSatisfy { $0.entryCount >= 50 })
+
+        // 2. SQL pack: uppercase & lowercase smart casing + multi-word SQL phrases
+        manager.setEnabled("en_sql", enabled: true)
+        let upperSQL = predictor.predictions(forPrefix: "SEL", limit: 5, useUserMemory: false)
+        #expect(upperSQL.first?.word == "SELECT * FROM")
+        #expect(upperSQL.first?.completionSuffix == "ECT * FROM")
+
+        let lowerSQL = predictor.predictions(forPrefix: "sel", limit: 5, useUserMemory: false)
+        #expect(lowerSQL.first?.word == "select * from")
+        #expect(lowerSQL.first?.completionSuffix == "ect * from")
+
+        // 3. Linux pack: systemctl boosted above generic "system", hyphenated prefix `ssh-` matches `ssh-keygen`
+        manager.setEnabled("en_linux", enabled: true)
+        let sysPreds = predictor.predictions(forPrefix: "sys", limit: 5, useUserMemory: false)
+        #expect(sysPreds.first?.word == "systemctl")
+        #expect(predictor.hasDomainPrefixMatch(for: "ssh-"))
+        let sshPreds = predictor.predictions(forPrefix: "ssh-", limit: 5, useUserMemory: false)
+        #expect(sshPreds.contains(where: { $0.word == "ssh-keygen" && $0.completionSuffix == "keygen" }))
+
+        // 4. Java, Python, Rust, Go, C++ keywords & dot/colon/dunder prefixes
+        manager.setEnabled("en_java", enabled: true)
+        manager.setEnabled("en_python", enabled: true)
+        manager.setEnabled("en_rust", enabled: true)
+        manager.setEnabled("en_go", enabled: true)
+        manager.setEnabled("en_cpp", enabled: true)
+
+        #expect(predictor.predictions(forPrefix: "Arr", limit: 5, useUserMemory: false).first?.word == "ArrayList")
+        #expect(predictor.hasDomainPrefixMatch(for: "System."))
+        #expect(predictor.predictions(forPrefix: "System.", limit: 5, useUserMemory: false).contains(where: { $0.word == "System.out.println" }))
+        #expect(predictor.predictions(forPrefix: "__in", limit: 5, useUserMemory: false).first?.word == "__init__")
+        #expect(predictor.predictions(forPrefix: "unw", limit: 5, useUserMemory: false).contains(where: { $0.word == "unwrap_or_else" }))
+        #expect(predictor.hasDomainPrefixMatch(for: "fmt."))
+        #expect(predictor.predictions(forPrefix: "fmt.", limit: 5, useUserMemory: false).contains(where: { $0.word == "fmt.Println" }))
+        #expect(predictor.hasDomainPrefixMatch(for: "std:"))
+        #expect(predictor.predictions(forPrefix: "std:", limit: 5, useUserMemory: false).contains(where: { $0.word == "std::vector" }))
+
+        // Normal prose dot does NOT trigger domain prefix continuation
+        #expect(!predictor.hasDomainPrefixMatch(for: "hello."))
+
+        // 5. Disabling packs removes domain terms immediately
+        manager.disableAllBuiltIn()
+        #expect(manager.activeTermCount == 0)
+        #expect(!predictor.hasDomainPrefixMatch(for: "std:"))
+
+        // 6. Custom English wordlist parser
+        let customText = """
+        # My custom Ruby/Elixir words
+        defmodule
+        SELECT * FROM users\t100
+        docker compose logs -f
+        defmodule
+        """
+        let parsedCustom = EnglishLexiconFileParser.parse(content: customText)
+        #expect(parsedCustom == ["defmodule", "SELECT * FROM users", "docker compose logs -f"])
     }
 }

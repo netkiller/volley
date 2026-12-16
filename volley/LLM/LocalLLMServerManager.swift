@@ -31,9 +31,16 @@ enum LLMServerState: Equatable, Sendable {
     }
 }
 
+struct LLMTokenProb: Equatable, Sendable {
+    let token: String
+    /// Raw pre-sampling softmax probability in [0, 1] for this generated token.
+    let probability: Double
+}
+
 struct LLMCompletionResponse: Sendable {
     let text: String
     let latencyMs: Int
+    let tokenProbabilities: [LLMTokenProb]
 }
 
 final class LocalLLMServerManager: ObservableObject {
@@ -234,10 +241,14 @@ final class LocalLLMServerManager: ObservableObject {
         let payload: [String: Any] = [
             "prompt": prompt,
             "n_predict": max(4, min(maxTokens, 48)),
-            "temperature": 0.2,
-            "top_p": 0.85,
-            "top_k": 30,
-            "repeat_penalty": 1.12,
+            // Greedy deterministic decoding avoids random topic drift on tiny 0.3B–1.5B models.
+            // `n_probs: 1` (with post_sampling_probs=false) returns true pre-sampling softmax
+            // probabilities so CompletionEngine can suppress low-confidence hallucinations.
+            "temperature": 0.0,
+            "top_k": 1,
+            "repeat_penalty": 1.08,
+            "n_probs": 1,
+            "post_sampling_probs": false,
             "cache_prompt": true,
             "stop": stopSequences
         ]
@@ -264,15 +275,60 @@ final class LocalLLMServerManager: ObservableObject {
                 return nil
             }
             let elapsedMs = max(1, Int(((CFAbsoluteTimeGetCurrent() - startedAt) * 1000.0).rounded()))
+            let tokenProbs = Self.parseTokenProbabilities(from: json["completion_probabilities"])
             lastLatencyMs = elapsedMs
             lastActivityTime = Date()
-            return LLMCompletionResponse(text: content, latencyMs: elapsedMs)
+            return LLMCompletionResponse(text: content, latencyMs: elapsedMs, tokenProbabilities: tokenProbs)
         } catch {
             if (error as NSError).code != NSURLErrorCancelled {
                 Self.logger.debug("LLM completion request error: \(error.localizedDescription)")
             }
             return nil
         }
+    }
+
+    /// Parses `completion_probabilities` returned by llama-server across both legacy (`probs`)
+    /// and modern (`logprob` / `top_logprobs` / `prob` / `top_probs`) JSON formats.
+    static func parseTokenProbabilities(from rawValue: Any?) -> [LLMTokenProb] {
+        guard let entries = rawValue as? [[String: Any]], !entries.isEmpty else {
+            return []
+        }
+
+        var result: [LLMTokenProb] = []
+        result.reserveCapacity(entries.count)
+
+        for entry in entries {
+            let token = (entry["token"] as? String)
+                ?? (entry["content"] as? String)
+                ?? ""
+
+            let prob: Double?
+            if let directProb = entry["prob"] as? Double {
+                prob = directProb
+            } else if let directLogProb = entry["logprob"] as? Double {
+                prob = exp(directLogProb)
+            } else if let topProbs = entry["top_probs"] as? [[String: Any]],
+                      let first = topProbs.first,
+                      let p = first["prob"] as? Double {
+                prob = p
+            } else if let topLogProbs = entry["top_logprobs"] as? [[String: Any]],
+                      let first = topLogProbs.first,
+                      let lp = first["logprob"] as? Double {
+                prob = exp(lp)
+            } else if let legacyProbs = entry["probs"] as? [[String: Any]],
+                      let first = legacyProbs.first,
+                      let p = first["prob"] as? Double {
+                prob = p
+            } else {
+                prob = nil
+            }
+
+            if let prob, prob.isFinite {
+                let clamped = min(1.0, max(0.0, prob))
+                result.append(LLMTokenProb(token: token, probability: clamped))
+            }
+        }
+        return result
     }
 
     // MARK: - Internal Subprocess Startup & Health Polling

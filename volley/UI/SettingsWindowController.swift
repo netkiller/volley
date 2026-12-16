@@ -52,7 +52,7 @@ private final class SettingsUIState: ObservableObject {
             return
         }
         guard let usableContext = CompletionEngine.extractUsableContext(from: aiTestPrompt) else {
-            aiTestError = "请先输入至少 2 个汉字作为测试上下文。"
+            aiTestError = "请输入至少 4 个汉字且未以句号/问号结尾的测试上下文。"
             return
         }
 
@@ -85,11 +85,17 @@ private final class SettingsUIState: ObservableObject {
             if let sanitized = CompletionEngine.sanitize(
                 rawOutput: response.text,
                 context: usableContext,
-                maxChars: maxChars
+                maxChars: maxChars,
+                tokenProbabilities: response.tokenProbabilities
             ) {
                 self.aiTestOutput = sanitized
             } else {
-                self.aiTestError = "模型返回内容为空或被过滤（原始输出：\(response.text.prefix(24))）"
+                let rawSnippet = response.text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(20)
+                if rawSnippet.isEmpty {
+                    self.aiTestError = "模型返回内容为空。"
+                } else {
+                    self.aiTestError = "模型对当前上文置信度较低，已自动过滤（原始候选：\(rawSnippet)）"
+                }
             }
         }
     }
@@ -159,8 +165,43 @@ private final class SettingsUIState: ObservableObject {
     }
 
     // Domain lexicon management UI state (no @State macro used)
+    @Published var lexiconSubTab: Int = 0 // 0 = 中文词库, 1 = 英文词库
     @Published var lexiconSearchQuery: String = ""
     @Published var lexiconImportError: String? = nil
+    @Published var englishLexiconSearchQuery: String = ""
+    @Published var englishLexiconImportError: String? = nil
+
+    func importCustomEnglishLexiconFile(manager: EnglishLexiconManager) {
+        englishLexiconImportError = nil
+        manager.lastStatusMessage = nil
+
+        let panel = NSOpenPanel()
+        panel.title = "加载本地英文词库文件"
+        panel.message = "支持纯文本词表（.txt / .tsv / .csv），每行一个单词、SQL 语句或命令（支持 # 注释）"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        var types: [UTType] = [.plainText, .commaSeparatedText, .tabSeparatedText]
+        if let tsvType = UTType(filenameExtension: "tsv") { types.append(tsvType) }
+        panel.allowedContentTypes = types
+
+        if panel.runModal() == .OK {
+            var importedCount = 0
+            var totalEntries = 0
+            for url in panel.urls {
+                do {
+                    let info = try manager.importCustomLexiconFile(from: url)
+                    importedCount += 1
+                    totalEntries += info.entryCount
+                } catch {
+                    englishLexiconImportError = "\(url.lastPathComponent)：\(error.localizedDescription)"
+                }
+            }
+            if importedCount > 1 {
+                manager.lastStatusMessage = "已批量加载 \(importedCount) 个英文词库，共 \(totalEntries) 条词条"
+            }
+        }
+    }
 
     func importCustomLexiconFile(manager: DomainLexiconManager) {
         lexiconImportError = nil
@@ -222,6 +263,7 @@ private final class SettingsUIState: ObservableObject {
     @Published var scanMessageByKeyboardID: [String: String] = [:]
     @Published var scanMessageIsWarningByKeyboardID: [String: Bool] = [:]
     @Published var scannedKeysByKeyboardID: [String: ScannedKeyboardKey] = [:]
+    @Published var editingMacroIDByKeyboardID: [String: UUID] = [:]
     @Published var draftActionTypeByKeyboardID: [String: MacroActionType] = [:]
     @Published var draftOutputTextByKeyboardID: [String: String] = [:]
     @Published var draftFunctionKeyByKeyboardID: [String: MacroFunctionKey] = [:]
@@ -437,8 +479,42 @@ private final class SettingsUIState: ObservableObject {
         }
     }
 
+    func beginEditingMacro(_ macro: KeyboardMacro, for device: KeyboardDeviceInfo) {
+        if activeScanTarget?.deviceID == device.id {
+            stopMacroScan(clearMessageFor: device.id)
+        }
+        editingMacroIDByKeyboardID[device.id] = macro.id
+        scannedKeysByKeyboardID[device.id] = ScannedKeyboardKey(
+            deviceID: device.id,
+            deviceName: device.displayName,
+            keyCode: macro.keyCode,
+            hidUsage: macro.hidUsage,
+            modifierRawValue: macro.modifierRawValue,
+            displayName: macro.keyDisplayName
+        )
+        draftActionTypeByKeyboardID[device.id] = macro.actionType
+        draftOutputTextByKeyboardID[device.id] = macro.outputText
+        draftFunctionKeyByKeyboardID[device.id] = macro.resolvedFunctionKey ?? .copy
+        draftScriptCommandByKeyboardID[device.id] = macro.scriptCommand
+        scanMessageByKeyboardID[device.id] = "正在编辑宏「\(macro.keyDisplayName)」，修改后点击「保存」即可生效"
+        scanMessageIsWarningByKeyboardID[device.id] = false
+    }
+
+    func cancelEditingMacro(for deviceID: String) {
+        if activeScanTarget?.deviceID == deviceID {
+            stopMacroScan(clearMessageFor: deviceID)
+        }
+        editingMacroIDByKeyboardID.removeValue(forKey: deviceID)
+        scannedKeysByKeyboardID.removeValue(forKey: deviceID)
+        draftOutputTextByKeyboardID[deviceID] = ""
+        draftScriptCommandByKeyboardID[deviceID] = ""
+        scanMessageByKeyboardID.removeValue(forKey: deviceID)
+        scanMessageIsWarningByKeyboardID.removeValue(forKey: deviceID)
+    }
+
     func addMacro(for device: KeyboardDeviceInfo, settings: VolleySettings, connectedIDs: Set<String>) {
         guard let scanned = scannedKeysByKeyboardID[device.id] else { return }
+        let editingID = editingMacroIDByKeyboardID[device.id]
         let actionType = draftActionTypeByKeyboardID[device.id] ?? .insertText
         let outputText = KeyboardMacro.clampedInsertText(draftOutputTextByKeyboardID[device.id] ?? "")
         let functionKey = draftFunctionKeyByKeyboardID[device.id] ?? .copy
@@ -448,6 +524,7 @@ private final class SettingsUIState: ObservableObject {
         guard canAddMacro(for: device.id) else { return }
 
         let macro = KeyboardMacro(
+            id: editingID ?? UUID(),
             keyCode: scanned.keyCode,
             hidUsage: scanned.hidUsage,
             modifierRawValue: scanned.modifierRawValue,
@@ -458,6 +535,7 @@ private final class SettingsUIState: ObservableObject {
             scriptCommand: scriptCommand
         )
         settings.addOrUpdateMacro(macro, for: device, connectedIDs: connectedIDs)
+        editingMacroIDByKeyboardID.removeValue(forKey: device.id)
         scannedKeysByKeyboardID.removeValue(forKey: device.id)
         switch actionType {
         case .insertText:
@@ -469,7 +547,8 @@ private final class SettingsUIState: ObservableObject {
         }
         let summary = macro.actionSummary
         let preview = summary.count > 40 ? "\(summary.prefix(40))…" : summary
-        scanMessageByKeyboardID[device.id] = "已添加宏：\(macro.keyDisplayName) → [\(actionType.displayTitle)] \(preview)"
+        let verb = editingID != nil ? "已更新宏" : "已添加宏"
+        scanMessageByKeyboardID[device.id] = "\(verb)：\(macro.keyDisplayName) → [\(actionType.displayTitle)] \(preview)"
         scanMessageIsWarningByKeyboardID[device.id] = false
     }
 
@@ -484,6 +563,7 @@ private struct SettingsRootView: View {
     @ObservedObject var settings: VolleySettings
     @ObservedObject var uiState: SettingsUIState
     @ObservedObject var lexiconManager: DomainLexiconManager
+    @ObservedObject var englishLexiconManager: EnglishLexiconManager
     @ObservedObject var downloader: LLMModelDownloader
     @ObservedObject var serverManager: LocalLLMServerManager
     @ObservedObject var keyboardManager: KeyboardDeviceManager
@@ -977,6 +1057,30 @@ private struct SettingsRootView: View {
     // MARK: - 词库管理 Tab
 
     private var lexiconTab: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Spacer()
+                Picker("词库语言", selection: $uiState.lexiconSubTab) {
+                    Text("中文词库").tag(0)
+                    Text("英文词库").tag(1)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 220)
+                Spacer()
+            }
+            .padding(.top, 4)
+            .padding(.bottom, 6)
+
+            if uiState.lexiconSubTab == 0 {
+                chineseLexiconForm
+            } else {
+                englishLexiconForm
+            }
+        }
+    }
+
+    private var chineseLexiconForm: some View {
         let enabledCount = lexiconManager.enabledPackIDs.count
         let searchResults = lexiconManager.searchTerms(query: uiState.lexiconSearchQuery, limit: 15)
 
@@ -1163,6 +1267,200 @@ private struct SettingsRootView: View {
                 }
                 .buttonStyle(.borderless)
                 .help("移除此自定义词库")
+            }
+
+            Toggle("", isOn: isOnBinding)
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+        }
+        .padding(.vertical, 2)
+    }
+
+    private var englishLexiconForm: some View {
+        let enabledCount = englishLexiconManager.enabledPackIDs.count
+        let searchResults = englishLexiconManager.searchTerms(query: uiState.englishLexiconSearchQuery, limit: 15)
+
+        return Form {
+            Section("英文预测词库状态与检索") {
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("已启用 \(enabledCount) 个英文专业词库 · 共 \(englishLexiconManager.activeTermCount) 条专业词条")
+                            .font(.system(size: 12.5, weight: .semibold))
+                        Text("基础通用英文字典（1.6 万词）始终内置常驻，开启专业词库后在英文预测中优先推荐。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("全部开启") {
+                        englishLexiconManager.enableAllBuiltIn()
+                    }
+                    .controlSize(.small)
+                    Button("全部关闭") {
+                        englishLexiconManager.disableAllBuiltIn()
+                    }
+                    .controlSize(.small)
+                }
+
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .foregroundStyle(.secondary)
+                        .font(.system(size: 12))
+                    TextField("搜索内置或已导入英文词条（如：SELECT / systemctl / println / ArrayList）…", text: $uiState.englishLexiconSearchQuery)
+                        .textFieldStyle(.plain)
+                    if !uiState.englishLexiconSearchQuery.isEmpty {
+                        Button {
+                            uiState.englishLexiconSearchQuery = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Color(nsColor: .textBackgroundColor))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .stroke(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 0.7)
+                )
+
+                if !uiState.englishLexiconSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    if searchResults.isEmpty {
+                        Text("未在英文专业或自定义词库中匹配到「\(uiState.englishLexiconSearchQuery)」")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(Array(searchResults.enumerated()), id: \.offset) { _, item in
+                                HStack(spacing: 8) {
+                                    Text(item.term)
+                                        .font(.system(size: 12, weight: .medium, design: .monospaced))
+                                    Spacer()
+                                    Text(item.packName)
+                                        .font(.system(size: 10, weight: .medium))
+                                        .foregroundStyle(Color.teal)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 1.5)
+                                        .background(Capsule().fill(Color.teal.opacity(0.13)))
+                                }
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+            }
+
+            Section("内置开发与技术词库（\(englishLexiconManager.builtInPacks.count) 大专业词库）") {
+                ForEach(englishLexiconManager.builtInPacks) { pack in
+                    englishDomainPackRow(pack)
+                }
+            }
+
+            Section("加载本地自定义英文词库") {
+                HStack(spacing: 8) {
+                    Button {
+                        uiState.importCustomEnglishLexiconFile(manager: englishLexiconManager)
+                    } label: {
+                        Label("加载英文词库文件…", systemImage: "square.and.arrow.down")
+                    }
+
+                    Button("打开词库目录") {
+                        try? FileManager.default.createDirectory(
+                            at: EnglishLexiconManager.customLexiconsDirectoryURL,
+                            withIntermediateDirectories: true
+                        )
+                        NSWorkspace.shared.open(EnglishLexiconManager.customLexiconsDirectoryURL)
+                    }
+                    .controlSize(.small)
+
+                    Spacer()
+                }
+
+                Text("支持导入 `.txt` / `.tsv` / `.csv` 英文词表（每行一条关键字、SQL 语句、Shell 命令或代码片段，支持 `#` 注释），实时生效。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                if let status = englishLexiconManager.lastStatusMessage {
+                    Text(status)
+                        .font(.caption)
+                        .foregroundStyle(.green)
+                }
+
+                if let err = uiState.englishLexiconImportError {
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+
+                if englishLexiconManager.customPacks.isEmpty {
+                    Text("暂未加载自定义英文词库，可点击上方「加载英文词库文件…」导入其他语言或内部 API 词表。")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                } else {
+                    ForEach(englishLexiconManager.customPacks) { pack in
+                        englishDomainPackRow(pack)
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private func englishDomainPackRow(_ pack: EnglishDomainPackInfo) -> some View {
+        let isOnBinding = Binding<Bool>(
+            get: { englishLexiconManager.isEnabled(pack.id) },
+            set: { englishLexiconManager.setEnabled(pack.id, enabled: $0) }
+        )
+
+        return HStack(spacing: 10) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(englishLexiconManager.isEnabled(pack.id) ? Color.teal.opacity(0.16) : Color.secondary.opacity(0.1))
+                    .frame(width: 30, height: 30)
+                Image(systemName: pack.icon)
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(englishLexiconManager.isEnabled(pack.id) ? Color.teal : .secondary)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(pack.name)
+                        .font(.system(size: 12.5, weight: .semibold))
+                    Text("\(pack.entryCount) 词")
+                        .font(.system(size: 10, weight: .medium).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Capsule().fill(Color.secondary.opacity(0.12)))
+                }
+                Text(pack.summary)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                if !pack.sampleWords.isEmpty {
+                    Text("例：\(pack.sampleWords.joined(separator: "、"))")
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            if !pack.isBuiltIn {
+                Button(role: .destructive) {
+                    englishLexiconManager.deleteCustomPack(id: pack.id)
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.system(size: 11.5))
+                }
+                .buttonStyle(.borderless)
+                .help("移除此自定义英文词库")
             }
 
             Toggle("", isOn: isOnBinding)
@@ -1648,6 +1946,9 @@ private struct SettingsRootView: View {
                 if uiState.scanningKeyboardID == device.id && newRole != .macro && newRole != .morse {
                     uiState.stopMacroScan(clearMessageFor: device.id)
                 }
+                if newRole != .macro, uiState.editingMacroIDByKeyboardID[device.id] != nil {
+                    uiState.cancelEditingMacro(for: device.id)
+                }
                 if newRole != .morse {
                     MorseKeyerManager.shared.reset()
                 }
@@ -2018,6 +2319,8 @@ private struct SettingsRootView: View {
         showDeviceSuffix: Bool
     ) -> some View {
         let isScanningThis = (uiState.activeScanTarget == .macroTrigger(deviceID: device.id))
+        let editingMacroID = uiState.editingMacroIDByKeyboardID[device.id]
+        let isEditingMacro = (editingMacroID != nil)
         let scannedKey = uiState.scannedKeysByKeyboardID[device.id]
         let liveMods = keyboardManager.liveScanningModifiers.union(uiState.localLiveScanModifiers)
         let liveModTokens = HIDKeyMapping.modifierTokens(for: liveMods)
@@ -2218,7 +2521,14 @@ private struct SettingsRootView: View {
                             .textFieldStyle(.roundedBorder)
                     }
 
-                    Button("添加") {
+                    if isEditingMacro {
+                        Button("取消") {
+                            uiState.cancelEditingMacro(for: device.id)
+                        }
+                        .controlSize(.regular)
+                    }
+
+                    Button(isEditingMacro ? "保存" : "添加") {
                         uiState.addMacro(for: device, settings: settings, connectedIDs: connectedIDs)
                     }
                     .buttonStyle(.borderedProminent)
@@ -2292,7 +2602,25 @@ private struct SettingsRootView: View {
                             .help("立即测试运行此脚本")
                         }
 
+                        let isEditingThisRow = (editingMacroID == macro.id)
+                        Button {
+                            if isEditingThisRow {
+                                uiState.cancelEditingMacro(for: device.id)
+                            } else {
+                                uiState.beginEditingMacro(macro, for: device)
+                            }
+                        } label: {
+                            Image(systemName: "pencil")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(isEditingThisRow ? Color.accentColor : Color.secondary)
+                        }
+                        .buttonStyle(.borderless)
+                        .help(isEditingThisRow ? "取消编辑此宏命令" : "编辑此宏命令")
+
                         Button(role: .destructive) {
+                            if isEditingThisRow {
+                                uiState.cancelEditingMacro(for: device.id)
+                            }
                             settings.deleteMacro(id: macro.id, for: device, connectedIDs: connectedIDs)
                         } label: {
                             Image(systemName: "trash")
@@ -2635,6 +2963,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             settings: VolleySettings.shared,
             uiState: uiState,
             lexiconManager: DomainLexiconManager.shared,
+            englishLexiconManager: EnglishLexiconManager.shared,
             downloader: LLMModelDownloader.shared,
             serverManager: LocalLLMServerManager.shared,
             keyboardManager: KeyboardDeviceManager.shared,

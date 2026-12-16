@@ -885,17 +885,28 @@ final class VolleySettings: ObservableObject {
         profile.vendorID = device.vendorID
         profile.productID = device.productID
 
-        if let existingIdx = profile.macros.firstIndex(where: {
-            $0.keyCode == macro.keyCode && $0.modifierRawValue == macro.modifierRawValue
+        var normalized = macro
+        normalized.outputText = KeyboardMacro.clampedInsertText(macro.outputText)
+
+        if let idIndex = profile.macros.firstIndex(where: { $0.id == normalized.id }) {
+            // Update the edited macro in place and remove any other entry bound to the same shortcut
+            profile.macros[idIndex] = normalized
+            profile.macros.removeAll { other in
+                other.id != normalized.id
+                    && other.keyCode == normalized.keyCode
+                    && other.modifierRawValue == normalized.modifierRawValue
+            }
+        } else if let existingIdx = profile.macros.firstIndex(where: {
+            $0.keyCode == normalized.keyCode && $0.modifierRawValue == normalized.modifierRawValue
         }) {
-            profile.macros[existingIdx].hidUsage = macro.hidUsage
-            profile.macros[existingIdx].keyDisplayName = macro.keyDisplayName
-            profile.macros[existingIdx].actionType = macro.actionType
-            profile.macros[existingIdx].outputText = KeyboardMacro.clampedInsertText(macro.outputText)
-            profile.macros[existingIdx].functionKeyID = macro.functionKeyID
-            profile.macros[existingIdx].scriptCommand = macro.scriptCommand
+            profile.macros[existingIdx].hidUsage = normalized.hidUsage
+            profile.macros[existingIdx].keyDisplayName = normalized.keyDisplayName
+            profile.macros[existingIdx].actionType = normalized.actionType
+            profile.macros[existingIdx].outputText = normalized.outputText
+            profile.macros[existingIdx].functionKeyID = normalized.functionKeyID
+            profile.macros[existingIdx].scriptCommand = normalized.scriptCommand
         } else {
-            profile.macros.append(macro)
+            profile.macros.append(normalized)
         }
         keyboardProfiles[device.id] = profile
     }

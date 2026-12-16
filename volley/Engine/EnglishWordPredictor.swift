@@ -43,10 +43,23 @@ public nonisolated final class EnglishWordPredictor: @unchecked Sendable {
         let baseRank: Int // Lower is more frequent (0 = highest frequency)
     }
 
+    private struct DomainTermEntry {
+        /// Exact display form from the enabled technical/developer lexicon (e.g. "SELECT * FROM", "systemctl status", "std::vector").
+        let displayTerm: String
+        /// Lowercase lookup key.
+        let lowerTerm: String
+        /// Insertion rank inside enabled domain packs (lower = higher priority).
+        let rank: Int
+    }
+
     private let lock = NSLock()
     /// Built-in dictionary indexed by 2-character lowercase prefix -> frequency-ordered entries.
     private let baseBuckets: [String: [WordEntry]]
     private let baseWordSet: Set<String>
+
+    /// Active English domain pack terms (SQL, Linux, Java, Python, Rust, etc.) indexed by 2-char lowercase prefix.
+    private var domainBuckets: [String: [DomainTermEntry]] = [:]
+    private var domainTermSet: Set<String> = []
 
     /// Learned custom words (canonical lowercase -> record) that have reached promotion threshold.
     private var customBuckets: [String: [String]] = [:]
@@ -101,10 +114,55 @@ public nonisolated final class EnglishWordPredictor: @unchecked Sendable {
         loadUserRecordsFromDisk()
     }
 
+    // MARK: - Domain Lexicon Integration
+
+    /// Replaces the active technical/developer domain terms (SQL, Linux, Java, Python, Rust, etc.).
+    /// Thread-safe and takes effect immediately on the next keystroke.
+    public func replaceDomainTerms(_ terms: [String]) {
+        var nextBuckets: [String: [DomainTermEntry]] = [:]
+        var nextSet = Set<String>()
+        nextBuckets.reserveCapacity(min(512, max(16, terms.count / 2)))
+        nextSet.reserveCapacity(terms.count)
+
+        var rank = 0
+        for raw in terms {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.count >= 2, trimmed.count <= 48 else { continue }
+            let lower = trimmed.lowercased()
+            guard nextSet.insert(lower).inserted else { continue }
+            let key = String(lower.prefix(2))
+            nextBuckets[key, default: []].append(
+                DomainTermEntry(displayTerm: trimmed, lowerTerm: lower, rank: rank)
+            )
+            rank += 1
+        }
+
+        lock.lock()
+        domainBuckets = nextBuckets
+        domainTermSet = nextSet
+        lock.unlock()
+    }
+
+    /// Returns `true` if any enabled domain lexicon entry strictly extends `prefix`
+    /// (used so `_`, `-`, `.`, `:` only continue the prediction buffer for real code/CLI prefixes
+    /// such as `fmt.`, `std::`, `ssh-`, `System.`, `__in` and never interfere with normal prose).
+    public func hasDomainPrefixMatch(for prefix: String) -> Bool {
+        guard prefix.count >= 2, prefix.count <= 46 else { return false }
+        let lowerPrefix = prefix.lowercased()
+        let key = String(lowerPrefix.prefix(2))
+
+        lock.lock()
+        let bucket = domainBuckets[key]
+        lock.unlock()
+
+        guard let bucket, !bucket.isEmpty else { return false }
+        return bucket.contains { $0.lowerTerm.count > lowerPrefix.count && $0.lowerTerm.hasPrefix(lowerPrefix) }
+    }
+
     // MARK: - User Memory & Learning
 
     /// Records a committed English word (either accepted from prediction or typed completely by the user).
-    /// - Known dictionary words immediately receive frequency boost.
+    /// - Known dictionary words and enabled domain terms immediately receive frequency boost.
     /// - Unknown (OOV) words are tracked and promoted into predictions once typed `customWordPromotionThreshold` times.
     public func recordWordCommit(
         _ rawWord: String,
@@ -113,12 +171,17 @@ public nonisolated final class EnglishWordPredictor: @unchecked Sendable {
         now: TimeInterval = Date().timeIntervalSince1970
     ) {
         let trimmed = rawWord.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count >= 3, trimmed.count <= 28 else { return }
-        guard trimmed.allSatisfy({ $0.isASCII && $0.isLetter }) else { return }
+        guard trimmed.count >= 3, trimmed.count <= 48 else { return }
+        guard trimmed.unicodeScalars.allSatisfy({ $0.value >= 32 && $0.value < 127 }) else { return }
+        if !isAcceptedPrediction {
+            guard trimmed.count <= 28, trimmed.allSatisfy({ $0.isASCII && $0.isLetter }) else { return }
+        }
         guard !Self.isDegenerateLetters(trimmed) else { return }
 
         let lower = trimmed.lowercased()
-        let isKnown = baseWordSet.contains(lower)
+        lock.lock()
+        let isKnown = baseWordSet.contains(lower) || domainTermSet.contains(lower)
+        lock.unlock()
         if !isKnown && !allowNewWord {
             return
         }
@@ -200,28 +263,34 @@ public nonisolated final class EnglishWordPredictor: @unchecked Sendable {
     // MARK: - Prefix Prediction
 
     /// Returns up to `limit` predicted completions strictly longer than `prefix`.
-    /// User-boosted known words and promoted custom learned words rank first by recency-weighted frequency.
+    /// Priority order:
+    ///   1. User-boosted known words and promoted custom learned words (recency-weighted)
+    ///   2. Enabled English domain pack terms (SQL, Linux, Java, Python, Rust, etc.)
+    ///   3. Generic 16k frequency-ranked built-in English dictionary
     public func predictions(
         forPrefix prefix: String,
         limit: Int = 5,
         useUserMemory: Bool = true,
         now: TimeInterval = Date().timeIntervalSince1970
     ) -> [EnglishPrediction] {
-        guard prefix.count >= 2, prefix.count <= 26 else { return [] }
-        guard prefix.allSatisfy({ $0.isASCII && $0.isLetter }) else { return [] }
+        guard prefix.count >= 2, prefix.count <= 46 else { return [] }
+        guard Self.isValidPredictionPrefix(prefix) else { return [] }
 
         let lowerPrefix = prefix.lowercased()
         let bucketKey = String(lowerPrefix.prefix(2))
+        let isPureLetters = prefix.allSatisfy({ $0.isASCII && $0.isLetter })
 
-        let baseEntries = baseBuckets[bucketKey] ?? []
+        let baseEntries = isPureLetters ? (baseBuckets[bucketKey] ?? []) : []
 
         var userRanked: [(canonical: String, preferred: String, score: Double, baseRank: Int)] = []
+        var domainMatches: [DomainTermEntry] = []
         var regularMatches: [WordEntry] = []
         regularMatches.reserveCapacity(limit + 2)
 
         lock.lock()
         let recordsSnapshot = useUserMemory ? userRecords : [:]
         let customCandidates = useUserMemory ? (customBuckets[bucketKey] ?? []) : []
+        let domainEntries = domainBuckets[bucketKey] ?? []
         lock.unlock()
 
         var seen = Set<String>()
@@ -239,7 +308,23 @@ public nonisolated final class EnglishWordPredictor: @unchecked Sendable {
             }
         }
 
-        // 2. Gather matching built-in dictionary words (separating user-boosted vs base-frequency)
+        // 2. Gather matching enabled English domain pack terms (SQL / Linux / programming languages)
+        for dEntry in domainEntries {
+            guard dEntry.lowerTerm.count > lowerPrefix.count, dEntry.lowerTerm.hasPrefix(lowerPrefix) else {
+                continue
+            }
+            if useUserMemory, let rec = recordsSnapshot[dEntry.lowerTerm], rec.useCount > 0 {
+                if seen.insert(dEntry.lowerTerm).inserted {
+                    // Preserve domain display form unless user explicitly typed a mixed-case form
+                    let preferred = Self.hasInternalUppercase(rec.preferredWord) ? rec.preferredWord : dEntry.displayTerm
+                    userRanked.append((dEntry.lowerTerm, preferred, rec.effectiveScore(now: now) + 0.5, dEntry.rank))
+                }
+            } else {
+                domainMatches.append(dEntry)
+            }
+        }
+
+        // 3. Gather matching built-in dictionary words (separating user-boosted vs base-frequency)
         for entry in baseEntries {
             guard entry.word.count > lowerPrefix.count, entry.word.hasPrefix(lowerPrefix) else {
                 continue
@@ -271,6 +356,12 @@ public nonisolated final class EnglishWordPredictor: @unchecked Sendable {
             if results.count >= limit { return results }
         }
 
+        for dEntry in domainMatches {
+            guard seen.insert(dEntry.lowerTerm).inserted else { continue }
+            results.append(makePrediction(prefix: prefix, lowerPrefix: lowerPrefix, canonical: dEntry.lowerTerm, preferred: dEntry.displayTerm))
+            if results.count >= limit { return results }
+        }
+
         for entry in regularMatches {
             guard seen.insert(entry.word).inserted else { continue }
             results.append(makePrediction(prefix: prefix, lowerPrefix: lowerPrefix, canonical: entry.word, preferred: entry.word))
@@ -282,20 +373,47 @@ public nonisolated final class EnglishWordPredictor: @unchecked Sendable {
 
     // MARK: - Formatting & Persistence Helpers
 
+    private static func isValidPredictionPrefix(_ prefix: String) -> Bool {
+        var hasLetter = false
+        for ch in prefix {
+            if ch.isASCII && ch.isLetter {
+                hasLetter = true
+            } else if ch == "_" || ch == "-" || ch == "." || ch == ":" || (ch.isASCII && ch.isNumber) {
+                continue
+            } else {
+                return false
+            }
+        }
+        return hasLetter || prefix.hasPrefix("__")
+    }
+
     private func makePrediction(
         prefix: String,
         lowerPrefix: String,
         canonical: String,
         preferred: String
     ) -> EnglishPrediction {
-        let isAllUpper = prefix.allSatisfy(\.isUppercase)
+        let lettersInPrefix = prefix.filter(\.isLetter)
+        let isAllUpper = !lettersInPrefix.isEmpty && lettersInPrefix.allSatisfy(\.isUppercase)
+        let isAllLower = !lettersInPrefix.isEmpty && lettersInPrefix.allSatisfy(\.isLowercase)
+
+        let preferredLetters = preferred.filter(\.isLetter)
+        let preferredIsAllUpper = !preferredLetters.isEmpty && preferredLetters.allSatisfy(\.isUppercase)
+
         let suffix: String
         if isAllUpper {
             suffix = String(canonical.dropFirst(lowerPrefix.count)).uppercased()
-        } else if Self.hasInternalUppercase(preferred),
-                  preferred.count == canonical.count,
+        } else if preferredIsAllUpper && isAllLower {
+            // For ALL-CAPS SQL phrases like "SELECT * FROM" typed in lowercase ("sel"),
+            // emit lowercase ("select * from") so direct suffix insertion stays uniform and valid SQL.
+            suffix = String(canonical.dropFirst(lowerPrefix.count))
+        } else if preferred.count == canonical.count,
                   String(preferred.prefix(prefix.count)) == prefix {
-            // Preserve camelCase suffix when user's typed prefix matches (e.g. "Mac" -> "MacBook", "Swift" -> "SwiftUI")
+            // Exact case-matched prefix (e.g. "Arr" -> "ArrayList", "fmt." -> "fmt.Println", "std:" -> "std::vector")
+            suffix = String(preferred.dropFirst(prefix.count))
+        } else if Self.hasInternalUppercase(preferred),
+                  preferred.count == canonical.count {
+            // Preserve internal camelCase suffix (e.g. "console." -> "console.log", "array" -> "arrayList")
             suffix = String(preferred.dropFirst(prefix.count))
         } else {
             suffix = String(canonical.dropFirst(lowerPrefix.count))

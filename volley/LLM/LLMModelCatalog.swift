@@ -103,6 +103,17 @@ enum LLMModelCatalog {
             isBaseModel: false
         ),
         LLMModelPreset(
+            id: "qwen25-1.5b",
+            name: "Qwen2.5-1.5B",
+            badge: "精准",
+            sizeLabel: "~1.0 GB",
+            summary: "上下文理解更准确、大幅减少跑题，Apple Silicon 流畅运行",
+            repoID: "Qwen/Qwen2.5-1.5B-Instruct-GGUF",
+            modelScopeRepoID: "Qwen/Qwen2.5-1.5B-Instruct-GGUF",
+            fileName: "qwen2.5-1.5b-instruct-q4_k_m.gguf",
+            isBaseModel: false
+        ),
+        LLMModelPreset(
             id: "ernie45-0.3b",
             name: "ERNIE-4.5-0.3B",
             badge: "极轻",
