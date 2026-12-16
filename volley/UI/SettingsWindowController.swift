@@ -199,8 +199,25 @@ private final class SettingsUIState: ObservableObject {
         }
     }
 
-    // Keyboard assignment & macro scanning UI state (no @State macro used)
-    @Published var scanningKeyboardID: String? = nil
+    enum KeyScanTarget: Equatable {
+        case macroTrigger(deviceID: String)
+        case morseStraightKey(deviceID: String)
+        case morseDotKey(deviceID: String)
+        case morseDashKey(deviceID: String)
+
+        var deviceID: String {
+            switch self {
+            case .macroTrigger(let id),
+                 .morseStraightKey(let id),
+                 .morseDotKey(let id),
+                 .morseDashKey(let id):
+                return id
+            }
+        }
+    }
+
+    // Keyboard assignment, macro & Morse scanning UI state (no @State macro used)
+    @Published var activeScanTarget: KeyScanTarget? = nil
     @Published var localLiveScanModifiers: NSEvent.ModifierFlags = []
     @Published var scanMessageByKeyboardID: [String: String] = [:]
     @Published var scanMessageIsWarningByKeyboardID: [String: Bool] = [:]
@@ -210,22 +227,36 @@ private final class SettingsUIState: ObservableObject {
     @Published var draftFunctionKeyByKeyboardID: [String: MacroFunctionKey] = [:]
     @Published var draftScriptCommandByKeyboardID: [String: String] = [:]
 
+    var scanningKeyboardID: String? {
+        activeScanTarget?.deviceID
+    }
+
     private var pendingLocalStandaloneModifierKeyCode: UInt16? = nil
     var lastScanCompletedUptimeNs: UInt64 = 0
 
-    func startMacroScan(for device: KeyboardDeviceInfo) {
+    func startKeyScan(target: KeyScanTarget, device: KeyboardDeviceInfo) {
         // Drop text field focus so the scanned keystroke is captured cleanly
         NSApp.keyWindow?.makeFirstResponder(nil)
+        MorseKeyerManager.shared.reset()
 
-        scanningKeyboardID = device.id
+        activeScanTarget = target
         localLiveScanModifiers = []
         pendingLocalStandaloneModifierKeyCode = nil
         lastScanCompletedUptimeNs = 0
-        scanMessageByKeyboardID[device.id] = "请按下「\(device.displayName)」上的按键或组合键（如 ⌘+O）…"
+        switch target {
+        case .macroTrigger:
+            scanMessageByKeyboardID[device.id] = "请按下「\(device.displayName)」上的按键或组合键（如 ⌘+O）…"
+        case .morseStraightKey:
+            scanMessageByKeyboardID[device.id] = "请按下「\(device.displayName)」上作为电键的按键…"
+        case .morseDotKey:
+            scanMessageByKeyboardID[device.id] = "请按下「\(device.displayName)」上作为点键（·）的按键…"
+        case .morseDashKey:
+            scanMessageByKeyboardID[device.id] = "请按下「\(device.displayName)」上作为划键（−）的按键…"
+        }
         scanMessageIsWarningByKeyboardID[device.id] = false
 
         KeyboardDeviceManager.shared.setMacroScanHandler { [weak self] scanned in
-            guard let self, self.scanningKeyboardID == device.id else { return }
+            guard let self, self.activeScanTarget == target else { return }
 
             if let sourceID = scanned.deviceID, sourceID != device.id {
                 let otherName = scanned.deviceName ?? "其他键盘"
@@ -234,14 +265,67 @@ private final class SettingsUIState: ObservableObject {
                 return
             }
 
-            self.scannedKeysByKeyboardID[device.id] = scanned
-            self.lastScanCompletedUptimeNs = DispatchTime.now().uptimeNanoseconds
-            self.stopMacroScan(clearMessageFor: device.id)
+            self.applyScannedKey(scanned, for: target)
         }
     }
 
+    func startMacroScan(for device: KeyboardDeviceInfo) {
+        startKeyScan(target: .macroTrigger(deviceID: device.id), device: device)
+    }
+
+    private func applyScannedKey(_ scanned: ScannedKeyboardKey, for target: KeyScanTarget) {
+        let deviceID = target.deviceID
+        let connected = KeyboardDeviceManager.shared.connectedKeyboards
+        let connectedIDs = Set(connected.map(\.id))
+        let device = connected.first(where: { $0.id == deviceID })
+
+        switch target {
+        case .macroTrigger:
+            scannedKeysByKeyboardID[deviceID] = scanned
+        case .morseStraightKey:
+            if let device {
+                let binding = MorseKeyBinding(
+                    keyCode: scanned.keyCode,
+                    hidUsage: scanned.hidUsage,
+                    modifierRawValue: scanned.modifierRawValue,
+                    keyDisplayName: scanned.displayName
+                )
+                VolleySettings.shared.updateMorseConfig(for: device, connectedIDs: connectedIDs) { cfg in
+                    cfg.straightKey = binding
+                }
+            }
+        case .morseDotKey:
+            if let device {
+                let binding = MorseKeyBinding(
+                    keyCode: scanned.keyCode,
+                    hidUsage: scanned.hidUsage,
+                    modifierRawValue: scanned.modifierRawValue,
+                    keyDisplayName: scanned.displayName
+                )
+                VolleySettings.shared.updateMorseConfig(for: device, connectedIDs: connectedIDs) { cfg in
+                    cfg.dotKey = binding
+                }
+            }
+        case .morseDashKey:
+            if let device {
+                let binding = MorseKeyBinding(
+                    keyCode: scanned.keyCode,
+                    hidUsage: scanned.hidUsage,
+                    modifierRawValue: scanned.modifierRawValue,
+                    keyDisplayName: scanned.displayName
+                )
+                VolleySettings.shared.updateMorseConfig(for: device, connectedIDs: connectedIDs) { cfg in
+                    cfg.dashKey = binding
+                }
+            }
+        }
+
+        lastScanCompletedUptimeNs = DispatchTime.now().uptimeNanoseconds
+        stopMacroScan(clearMessageFor: deviceID)
+    }
+
     func stopMacroScan(clearMessageFor deviceID: String? = nil) {
-        scanningKeyboardID = nil
+        activeScanTarget = nil
         localLiveScanModifiers = []
         pendingLocalStandaloneModifierKeyCode = nil
         KeyboardDeviceManager.shared.setMacroScanHandler(nil)
@@ -252,7 +336,7 @@ private final class SettingsUIState: ObservableObject {
     }
 
     func handleLocalMonitorFlagsChangedDuringScan(_ event: NSEvent) {
-        guard let targetID = scanningKeyboardID else { return }
+        guard let target = activeScanTarget else { return }
         let mods = event.modifierFlags.intersection(HIDKeyMapping.macroModifierMask)
         localLiveScanModifiers = mods
 
@@ -284,21 +368,19 @@ private final class SettingsUIState: ObservableObject {
         } else if pendingLocalStandaloneModifierKeyCode == event.keyCode {
             pendingLocalStandaloneModifierKeyCode = nil
             let scanned = ScannedKeyboardKey(
-                deviceID: targetID,
+                deviceID: target.deviceID,
                 deviceName: nil,
                 keyCode: event.keyCode,
                 hidUsage: HIDKeyMapping.hidUsage(forMacKeyCode: event.keyCode),
                 modifierRawValue: 0,
                 displayName: HIDKeyMapping.formatShortcut(keyCode: event.keyCode, modifiers: [])
             )
-            scannedKeysByKeyboardID[targetID] = scanned
-            lastScanCompletedUptimeNs = DispatchTime.now().uptimeNanoseconds
-            stopMacroScan(clearMessageFor: targetID)
+            applyScannedKey(scanned, for: target)
         }
     }
 
     func handleLocalMonitorKeyDownDuringScan(_ event: NSEvent) {
-        guard let targetID = scanningKeyboardID else { return }
+        guard let target = activeScanTarget else { return }
         pendingLocalStandaloneModifierKeyCode = nil
         if HIDKeyMapping.isModifierKeyCode(event.keyCode) {
             return
@@ -312,36 +394,32 @@ private final class SettingsUIState: ObservableObject {
         // Fallback when Input Monitoring has not been granted yet so scanning still works locally.
         let mods = event.modifierFlags.intersection(HIDKeyMapping.macroModifierMask)
         let scanned = ScannedKeyboardKey(
-            deviceID: targetID,
+            deviceID: target.deviceID,
             deviceName: nil,
             keyCode: event.keyCode,
             hidUsage: HIDKeyMapping.hidUsage(forMacKeyCode: event.keyCode),
             modifierRawValue: mods.rawValue,
             displayName: HIDKeyMapping.formatShortcut(keyCode: event.keyCode, modifiers: mods)
         )
-        scannedKeysByKeyboardID[targetID] = scanned
-        lastScanCompletedUptimeNs = DispatchTime.now().uptimeNanoseconds
-        stopMacroScan(clearMessageFor: targetID)
+        applyScannedKey(scanned, for: target)
     }
 
     func completeScanFromTapBackupIfStillScanning(keyCode: UInt16, modifiers: NSEvent.ModifierFlags) {
-        guard let targetID = scanningKeyboardID else { return }
+        guard let target = activeScanTarget else { return }
         if HIDKeyMapping.isModifierKeyCode(keyCode) {
             return
         }
         let hidUsage = HIDKeyMapping.hidUsage(forMacKeyCode: keyCode)
         let mods = modifiers.intersection(HIDKeyMapping.macroModifierMask)
         let scanned = ScannedKeyboardKey(
-            deviceID: targetID,
+            deviceID: target.deviceID,
             deviceName: nil,
             keyCode: keyCode,
             hidUsage: hidUsage,
             modifierRawValue: mods.rawValue,
             displayName: HIDKeyMapping.formatShortcut(keyCode: keyCode, modifiers: mods, hidUsage: hidUsage)
         )
-        scannedKeysByKeyboardID[targetID] = scanned
-        lastScanCompletedUptimeNs = DispatchTime.now().uptimeNanoseconds
-        stopMacroScan(clearMessageFor: targetID)
+        applyScannedKey(scanned, for: target)
     }
 
     func canAddMacro(for deviceID: String) -> Bool {
@@ -362,7 +440,7 @@ private final class SettingsUIState: ObservableObject {
     func addMacro(for device: KeyboardDeviceInfo, settings: VolleySettings, connectedIDs: Set<String>) {
         guard let scanned = scannedKeysByKeyboardID[device.id] else { return }
         let actionType = draftActionTypeByKeyboardID[device.id] ?? .insertText
-        let outputText = draftOutputTextByKeyboardID[device.id] ?? ""
+        let outputText = KeyboardMacro.clampedInsertText(draftOutputTextByKeyboardID[device.id] ?? "")
         let functionKey = draftFunctionKeyByKeyboardID[device.id] ?? .copy
         let scriptCommand = (draftScriptCommandByKeyboardID[device.id] ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -389,7 +467,9 @@ private final class SettingsUIState: ObservableObject {
         case .runScript:
             draftScriptCommandByKeyboardID[device.id] = ""
         }
-        scanMessageByKeyboardID[device.id] = "已添加宏：\(macro.keyDisplayName) → [\(actionType.displayTitle)] \(macro.actionSummary)"
+        let summary = macro.actionSummary
+        let preview = summary.count > 40 ? "\(summary.prefix(40))…" : summary
+        scanMessageByKeyboardID[device.id] = "已添加宏：\(macro.keyDisplayName) → [\(actionType.displayTitle)] \(preview)"
         scanMessageIsWarningByKeyboardID[device.id] = false
     }
 
@@ -408,6 +488,8 @@ private struct SettingsRootView: View {
     @ObservedObject var serverManager: LocalLLMServerManager
     @ObservedObject var keyboardManager: KeyboardDeviceManager
     @ObservedObject var macroManager: MacroExecutionManager
+    @ObservedObject var morseManager: MorseKeyerManager
+    @FocusState private var focusedMacroTextDeviceID: String?
 
     var body: some View {
         TabView(selection: $uiState.selectedTab) {
@@ -1410,6 +1492,9 @@ private struct SettingsRootView: View {
         let macroKeyboards = connected.filter {
             settings.keyboardRole(for: $0, connectedIDs: connectedIDs) == .macro
         }
+        let morseKeyboards = connected.filter {
+            settings.keyboardRole(for: $0, connectedIDs: connectedIDs) == .morse
+        }
         let disconnectedConfiguredProfiles = settings.keyboardProfiles.values
             .filter { !connectedIDs.contains($0.id) && ($0.role != .chinese || !$0.macros.isEmpty) }
             .sorted { $0.lastKnownName.localizedCaseInsensitiveCompare($1.lastKnownName) == .orderedAscending }
@@ -1513,6 +1598,10 @@ private struct SettingsRootView: View {
                 macroDefinitionSection(for: device, connectedIDs: connectedIDs, showDeviceSuffix: macroKeyboards.count > 1)
             }
 
+            ForEach(morseKeyboards) { device in
+                morseDefinitionSection(for: device, connectedIDs: connectedIDs, showDeviceSuffix: morseKeyboards.count > 1)
+            }
+
             if !disconnectedConfiguredProfiles.isEmpty {
                 Section("已保存但当前未连接的键盘") {
                     ForEach(disconnectedConfiguredProfiles) { profile in
@@ -1556,8 +1645,11 @@ private struct SettingsRootView: View {
         let roleBinding = Binding<KeyboardInputRole>(
             get: { settings.keyboardRole(for: device, connectedIDs: connectedIDs) },
             set: { newRole in
-                if uiState.scanningKeyboardID == device.id && newRole != .macro {
+                if uiState.scanningKeyboardID == device.id && newRole != .macro && newRole != .morse {
                     uiState.stopMacroScan(clearMessageFor: device.id)
+                }
+                if newRole != .morse {
+                    MorseKeyerManager.shared.reset()
                 }
                 settings.setKeyboardRole(newRole, for: device, connectedIDs: connectedIDs)
             }
@@ -1605,6 +1697,11 @@ private struct SettingsRootView: View {
                         Text("·")
                         Text("\(macroCount) 条宏")
                             .foregroundStyle(Color.accentColor)
+                    } else if currentRole == .morse {
+                        let mcfg = settings.morseConfig(for: device, connectedIDs: connectedIDs)
+                        Text("·")
+                        Text(mcfg.mode.displayTitle)
+                            .foregroundStyle(.indigo)
                     }
                 }
                 .font(.caption)
@@ -1633,6 +1730,285 @@ private struct SettingsRootView: View {
             return .teal
         case .macro:
             return .purple
+        case .morse:
+            return .indigo
+        }
+    }
+
+    private func morseDefinitionSection(
+        for device: KeyboardDeviceInfo,
+        connectedIDs: Set<String>,
+        showDeviceSuffix: Bool
+    ) -> some View {
+        let config = settings.morseConfig(for: device, connectedIDs: connectedIDs)
+        let modeBinding = Binding<MorseKeyerMode>(
+            get: { settings.morseConfig(for: device, connectedIDs: connectedIDs).mode },
+            set: { newMode in
+                if uiState.scanningKeyboardID == device.id {
+                    uiState.stopMacroScan(clearMessageFor: device.id)
+                }
+                MorseKeyerManager.shared.reset()
+                settings.updateMorseConfig(for: device, connectedIDs: connectedIDs) { cfg in
+                    cfg.mode = newMode
+                }
+            }
+        )
+        let freqBinding = Binding<Double>(
+            get: { Double(settings.morseConfig(for: device, connectedIDs: connectedIDs).sidetoneFrequencyHz) },
+            set: { newHz in
+                let snapped = Int((newHz / 10.0).rounded()) * 10
+                settings.updateMorseConfig(for: device, connectedIDs: connectedIDs) { cfg in
+                    cfg.sidetoneFrequencyHz = min(2000, max(300, snapped))
+                }
+            }
+        )
+        let speedBinding = Binding<Double>(
+            get: { Double(settings.morseConfig(for: device, connectedIDs: connectedIDs).speedWPM) },
+            set: { newWPM in
+                settings.updateMorseConfig(for: device, connectedIDs: connectedIDs) { cfg in
+                    cfg.speedWPM = Int(newWPM.rounded())
+                }
+            }
+        )
+
+        let statusMsg = uiState.scanMessageByKeyboardID[device.id]
+        let statusIsWarn = uiState.scanMessageIsWarningByKeyboardID[device.id] ?? false
+        let sectionTitle = showDeviceSuffix
+            ? "摩尔斯码设置 — \(device.displayName)"
+            : "摩尔斯码设置（\(device.displayName)）"
+
+        return Section(sectionTitle) {
+            VStack(alignment: .leading, spacing: 11) {
+                // Mode selector: 手动键 | 自动键
+                HStack(spacing: 8) {
+                    Text("电键模式")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 56, alignment: .leading)
+
+                    Picker("电键模式", selection: modeBinding) {
+                        ForEach(MorseKeyerMode.allCases) { mode in
+                            Text(mode.displayTitle).tag(mode)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(width: 190)
+
+                    Spacer()
+                }
+
+                if config.mode == .straight {
+                    // 手动键：定义按键（扫描）
+                    morseKeyScanRow(
+                        label: "定义按键",
+                        scanButtonTitle: "开始扫描",
+                        binding: config.straightKey,
+                        target: .morseStraightKey(deviceID: device.id),
+                        device: device
+                    )
+                } else {
+                    // 自动键：点键扫描 + 划键扫描 + 速度 5~30
+                    morseKeyScanRow(
+                        label: "点键 (·)",
+                        scanButtonTitle: "点键扫描",
+                        binding: config.dotKey,
+                        target: .morseDotKey(deviceID: device.id),
+                        device: device
+                    )
+
+                    morseKeyScanRow(
+                        label: "划键 (−)",
+                        scanButtonTitle: "划键扫描",
+                        binding: config.dashKey,
+                        target: .morseDashKey(deviceID: device.id),
+                        device: device
+                    )
+
+                    HStack(spacing: 8) {
+                        Text("速度")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 56, alignment: .leading)
+
+                        Slider(value: speedBinding, in: 5...30, step: 1)
+
+                        Text("\(config.speedWPM) WPM")
+                            .font(.system(size: 12, weight: .medium, design: .monospaced))
+                            .foregroundStyle(.primary)
+                            .frame(width: 62, alignment: .trailing)
+                    }
+                }
+
+                // 拍频 300~2000Hz（手动键与自动键共用；不传 step 以避免 macOS NSSlider 渲染 171 个刻度汇聚成横线）
+                HStack(spacing: 8) {
+                    Text("拍频")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 56, alignment: .leading)
+
+                    Slider(value: freqBinding, in: 300...2000)
+
+                    Text("\(config.sidetoneFrequencyHz) Hz")
+                        .font(.system(size: 12, weight: .medium, design: .monospaced))
+                        .foregroundStyle(.primary)
+                        .frame(width: 62, alignment: .trailing)
+
+                    Button {
+                        MorseAudioSidetone.shared.playPreviewTone(frequencyHz: config.sidetoneFrequencyHz)
+                    } label: {
+                        Image(systemName: "speaker.wave.2")
+                            .font(.system(size: 11.5))
+                    }
+                    .controlSize(.small)
+                    .help("试听当前拍频侧音")
+                }
+
+                if let statusMsg, !statusMsg.isEmpty {
+                    Text(statusMsg)
+                        .font(.caption)
+                        .foregroundStyle(statusIsWarn ? .orange : Color.accentColor)
+                }
+
+                Divider()
+
+                // Live keying preview bar
+                HStack(spacing: 8) {
+                    Text("实时译码")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 56, alignment: .leading)
+
+                    if !morseManager.livePatternVisual.isEmpty {
+                        HStack(spacing: 5) {
+                            Text(morseManager.livePatternVisual)
+                                .font(.system(size: 13, weight: .bold, design: .monospaced))
+                                .foregroundStyle(.indigo)
+                            if !morseManager.liveDecodedCandidate.isEmpty {
+                                Text("→ \(morseManager.liveDecodedCandidate)")
+                                    .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(.green)
+                            }
+                        }
+                    } else if !morseManager.recentDecodedText.isEmpty {
+                        Text(morseManager.recentDecodedText)
+                            .font(.system(size: 12.5, weight: .medium, design: .monospaced))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .truncationMode(.head)
+                    } else {
+                        Text(
+                            config.mode == .straight
+                                ? "按下已定义的电键拍发（短按点 ·，长按划 −），松开停顿后自动上屏对应字符"
+                                : "按点键发点（·）、按划键发划（−），同时按住自动交替发报并译码上屏"
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                    }
+
+                    Spacer()
+
+                    if !morseManager.recentDecodedText.isEmpty {
+                        Button("清空") {
+                            morseManager.reset(clearRecentText: true)
+                        }
+                        .controlSize(.mini)
+                    }
+                }
+            }
+            .padding(.vertical, 2)
+        }
+    }
+
+    private func morseKeyScanRow(
+        label: String,
+        scanButtonTitle: String,
+        binding: MorseKeyBinding?,
+        target: SettingsUIState.KeyScanTarget,
+        device: KeyboardDeviceInfo
+    ) -> some View {
+        let isScanningThis = (uiState.activeScanTarget == target)
+        let liveMods = keyboardManager.liveScanningModifiers.union(uiState.localLiveScanModifiers)
+        let liveModTokens = HIDKeyMapping.modifierTokens(for: liveMods)
+
+        return HStack(spacing: 8) {
+            Text(label)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.secondary)
+                .frame(width: 56, alignment: .leading)
+
+            if isScanningThis {
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .controlSize(.mini)
+                    if !liveModTokens.isEmpty {
+                        KeyShortcutBadgesView(tokens: liveModTokens, isHighlighted: true)
+                        Text("+ …")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(Color.accentColor)
+                    } else {
+                        Text("请按下按键…")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(Color.accentColor)
+                    }
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Color.accentColor.opacity(0.10))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .stroke(Color.accentColor.opacity(0.55), lineWidth: 1)
+                )
+            } else if let binding {
+                let tokens = HIDKeyMapping.shortcutTokens(
+                    keyCode: binding.keyCode,
+                    modifierRawValue: binding.modifierRawValue,
+                    hidUsage: binding.hidUsage
+                )
+                HStack(spacing: 6) {
+                    KeyShortcutBadgesView(tokens: tokens, isHighlighted: true)
+                    if tokens.contains(where: { $0.sfSymbol != nil }) {
+                        Text(
+                            HIDKeyMapping.formatReadableShortcut(
+                                keyCode: binding.keyCode,
+                                modifierRawValue: binding.modifierRawValue,
+                                hidUsage: binding.hidUsage
+                            )
+                        )
+                        .font(.system(size: 12, weight: .medium, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                    }
+                }
+            } else {
+                Text("未扫描")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.tertiary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(Color.secondary.opacity(0.08))
+                    )
+            }
+
+            Spacer()
+
+            if isScanningThis {
+                Button("停止扫描") {
+                    uiState.stopMacroScan(clearMessageFor: device.id)
+                }
+                .controlSize(.small)
+            } else {
+                Button {
+                    uiState.startKeyScan(target: target, device: device)
+                } label: {
+                    Label(binding == nil ? scanButtonTitle : "重新扫描", systemImage: "dot.radiowaves.left.and.right")
+                }
+                .controlSize(.small)
+            }
         }
     }
 
@@ -1641,7 +2017,7 @@ private struct SettingsRootView: View {
         connectedIDs: Set<String>,
         showDeviceSuffix: Bool
     ) -> some View {
-        let isScanningThis = (uiState.scanningKeyboardID == device.id)
+        let isScanningThis = (uiState.activeScanTarget == .macroTrigger(deviceID: device.id))
         let scannedKey = uiState.scannedKeysByKeyboardID[device.id]
         let liveMods = keyboardManager.liveScanningModifiers.union(uiState.localLiveScanModifiers)
         let liveModTokens = HIDKeyMapping.modifierTokens(for: liveMods)
@@ -1654,8 +2030,11 @@ private struct SettingsRootView: View {
 
         let draftTextBinding = Binding<String>(
             get: { uiState.draftOutputTextByKeyboardID[device.id] ?? "" },
-            set: { uiState.draftOutputTextByKeyboardID[device.id] = $0 }
+            set: { newValue in
+                uiState.draftOutputTextByKeyboardID[device.id] = KeyboardMacro.clampedInsertText(newValue)
+            }
         )
+        let draftTextCount = (uiState.draftOutputTextByKeyboardID[device.id] ?? "").count
         let draftFunctionKeyBinding = Binding<MacroFunctionKey>(
             get: { uiState.draftFunctionKeyByKeyboardID[device.id] ?? .copy },
             set: { uiState.draftFunctionKeyByKeyboardID[device.id] = $0 }
@@ -1792,6 +2171,25 @@ private struct SettingsRootView: View {
                         TextField("", text: draftTextBinding)
                             .labelsHidden()
                             .textFieldStyle(.roundedBorder)
+                            .focused($focusedMacroTextDeviceID, equals: device.id)
+
+                        Button {
+                            focusedMacroTextDeviceID = device.id
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                                NSApp.orderFrontCharacterPalette(nil)
+                            }
+                        } label: {
+                            Image(systemName: "face.smiling")
+                                .font(.system(size: 13.5))
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.borderless)
+                        .help("插入表情符号与 Unicode 字符")
+
+                        Text("\(draftTextCount)/\(KeyboardMacro.maxInsertTextLength)")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(draftTextCount >= KeyboardMacro.maxInsertTextLength ? .orange : .secondary)
+                            .frame(minWidth: 42, alignment: .trailing)
 
                     case .functionKey:
                         Text("功能按键")
@@ -2194,6 +2592,10 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         window?.isKeyWindow == true
     }
 
+    var isEditingTextInPreferences: Bool {
+        window?.firstResponder is NSTextView
+    }
+
     var isScanningMacro: Bool {
         uiState.scanningKeyboardID != nil
     }
@@ -2236,7 +2638,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             downloader: LLMModelDownloader.shared,
             serverManager: LocalLLMServerManager.shared,
             keyboardManager: KeyboardDeviceManager.shared,
-            macroManager: MacroExecutionManager.shared
+            macroManager: MacroExecutionManager.shared,
+            morseManager: MorseKeyerManager.shared
         )
         let hostingController = NSHostingController(rootView: rootView)
 

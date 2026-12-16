@@ -422,10 +422,34 @@ final class VolleyInputController: IMKInputController {
             self.completionContextBuffer.append(text)
             return true
         }
+
+        MorseKeyerManager.shared.activeIMKMarkedTextUpdater = { [weak self] marked in
+            guard let self, let activeClient = self.client() as? IMKTextInput else {
+                return false
+            }
+            self.setMarkedText(marked, client: activeClient)
+            return true
+        }
+        MorseKeyerManager.shared.activeIMKCommitText = { [weak self] text in
+            guard let self, let activeClient = self.client() as? IMKTextInput else {
+                return false
+            }
+            self.insertCommittedText(text, client: activeClient)
+            self.completionContextBuffer.append(text)
+            return true
+        }
+        MorseKeyerManager.shared.activeIMKClearMarkedText = { [weak self] in
+            guard let self, let activeClient = self.client() as? IMKTextInput else { return }
+            self.clearMarkedText(client: activeClient)
+        }
     }
 
     override func deactivateServer(_ sender: Any!) {
         MacroExecutionManager.shared.activeIMKTextInserter = nil
+        MorseKeyerManager.shared.activeIMKMarkedTextUpdater = nil
+        MorseKeyerManager.shared.activeIMKCommitText = nil
+        MorseKeyerManager.shared.activeIMKClearMarkedText = nil
+        MorseKeyerManager.shared.reset()
         clearChordTracking()
         dismissAICompletion()
         let textClient = (sender as? IMKTextInput) ?? self.client()
@@ -623,6 +647,22 @@ final class VolleyInputController: IMKInputController {
             }
             lastActiveKeyboardDeviceID = src.deviceID
             lastActiveKeyboardRole = .macro
+            return false
+        }
+
+        // Morse code keyboard: bound Morse keys are intercepted by CGEventTap; unmapped keys pass through cleanly
+        if let src = resolvedSource, assignedRole == .morse {
+            clearChordTracking()
+            dismissAICompletion()
+            dismissEnglishPredictions(clearBuffer: true)
+            if let session {
+                flushPendingLeadingSemicolon(session: session, client: textClient)
+                if session.isComposing {
+                    handlePendingCompositionOnSwitchToEnglish(session: session, client: textClient)
+                }
+            }
+            lastActiveKeyboardDeviceID = src.deviceID
+            lastActiveKeyboardRole = .morse
             return false
         }
 

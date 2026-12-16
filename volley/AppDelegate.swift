@@ -43,6 +43,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         EnglishPredictionPanelController.shared.hide()
         KeyboardDeviceManager.shared.stop()
         MacroExecutionManager.shared.stop()
+        MorseKeyerManager.shared.reset()
+        MorseAudioSidetone.shared.stop()
         LocalLLMServerManager.shared.stop()
         Self.logger.info("Volley Input Method terminating")
     }

@@ -28,6 +28,7 @@ final class MacroExecutionManager: ObservableObject {
 
     private static let logger = Logger(subsystem: "cn.netkiller.inputmethod.volley", category: "MacroExec")
     private static let syntheticEventMagic: Int64 = 0x564F_4C4C_4559_4D43 // "VOLLEYMC"
+    private static let unicodePostQueue = DispatchQueue(label: "cn.netkiller.volley.macro.unicode", qos: .userInteractive)
 
     @Published private(set) var hasAccessibilityPermission: Bool = false
     @Published private(set) var isEventTapActive: Bool = false
@@ -37,6 +38,7 @@ final class MacroExecutionManager: ObservableObject {
     private let dedupLock = NSLock()
     private var lastTriggerUptimeByMacroID: [UUID: UInt64] = [:]
     private var swallowedKeyCodes: Set<UInt16> = []
+    private var activeMorseKeys: [UInt16: (role: MorseKeyRole, config: MorseKeyboardConfig)] = [:]
 
     /// Tracks a pressed standalone modifier key so tapping e.g. Right Option alone can trigger a macro,
     /// while holding it as part of a combo (Option+A) cancels standalone triggering.
@@ -231,8 +233,13 @@ final class MacroExecutionManager: ObservableObject {
             isBrightnessVirtualKey = false
         }
 
-        // Swallow matching keyUp for any keyDown we previously swallowed
+        // Swallow matching keyUp for any keyDown we previously swallowed (macro or Morse key)
         if type == .keyUp {
+            if let morseActive = activeMorseKeys.removeValue(forKey: rawKeyCode)
+                ?? activeMorseKeys.removeValue(forKey: keyCode) {
+                MorseKeyerManager.shared.handleKeyUp(role: morseActive.role, config: morseActive.config)
+                return nil
+            }
             if swallowedKeyCodes.remove(rawKeyCode) != nil || swallowedKeyCodes.remove(keyCode) != nil {
                 return nil
             }
@@ -242,10 +249,10 @@ final class MacroExecutionManager: ObservableObject {
             return Unmanaged.passUnretained(event)
         }
 
-        // While actively scanning a macro key (or within 600ms after HID scan completed) in Preferences,
-        // swallow keyDown at the HID tap level so system keys (ScrLk/F14/145, Pause/F15/144, Cmd+Space, etc.)
-        // never leak to macOS while IOHIDManager captures the raw hardware scan code cleanly.
-        if SettingsWindowController.shared.isWindowKey {
+        // While actively scanning a macro/Morse key (or within 600ms after HID scan completed) in Preferences,
+        // swallow keyDown at the HID tap level so system keys never leak to macOS.
+        let isInPreferencesWindow = SettingsWindowController.shared.isWindowKey
+        if isInPreferencesWindow {
             pendingStandaloneModifierKeyCode = nil
             if type == .keyDown,
                SettingsWindowController.shared.shouldSwallowEventsForScan,
@@ -270,17 +277,28 @@ final class MacroExecutionManager: ObservableObject {
                     return nil
                 }
             }
-            return Unmanaged.passUnretained(event)
+            // Allow live Morse key testing on Preferences window when not editing a TextField
+            if !VolleySettings.shared.hasAnyMorseKeyboard || SettingsWindowController.shared.isEditingTextInPreferences {
+                return Unmanaged.passUnretained(event)
+            }
         }
 
         let settings = VolleySettings.shared
-        guard settings.hasAnyMacroKeyboard else {
+        guard settings.hasAnyMacroKeyboard || settings.hasAnyMorseKeyboard else {
             return Unmanaged.passUnretained(event)
         }
 
         let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
 
+        // Swallow OS-synthesized autorepeat for held Morse keys immediately
+        if type == .keyDown && (activeMorseKeys[rawKeyCode] != nil || activeMorseKeys[keyCode] != nil) {
+            return nil
+        }
+
         if type == .flagsChanged {
+            if isInPreferencesWindow {
+                return Unmanaged.passUnretained(event)
+            }
             return handleFlagsChangedTapEvent(keyCode: keyCode, event: event, settings: settings)
         }
 
@@ -315,11 +333,57 @@ final class MacroExecutionManager: ObservableObject {
             productID: src.productID,
             connectedIDs: connectedIDs
         )
+
+        let modifiers = Self.nsModifiers(from: event.flags)
+
+        // MARK: Morse Code Keyboard Handling (手动键 / 自动键)
+        if role == .morse {
+            let morseConfig = settings.morseConfig(
+                forDeviceID: src.deviceID,
+                vendorID: src.vendorID,
+                productID: src.productID,
+                connectedIDs: connectedIDs
+            )
+            let matchedMorseRole: MorseKeyRole?
+            switch morseConfig.mode {
+            case .straight:
+                if let straight = morseConfig.straightKey,
+                   straight.matches(keyCode: keyCode, hidUsage: src.hidUsage, modifiers: modifiers) {
+                    matchedMorseRole = .straight
+                } else {
+                    matchedMorseRole = nil
+                }
+            case .automatic:
+                if let dot = morseConfig.dotKey,
+                   dot.matches(keyCode: keyCode, hidUsage: src.hidUsage, modifiers: modifiers) {
+                    matchedMorseRole = .dot
+                } else if let dash = morseConfig.dashKey,
+                          dash.matches(keyCode: keyCode, hidUsage: src.hidUsage, modifiers: modifiers) {
+                    matchedMorseRole = .dash
+                } else {
+                    matchedMorseRole = nil
+                }
+            }
+
+            if let morseRole = matchedMorseRole {
+                if !isRepeat {
+                    activeMorseKeys[rawKeyCode] = (morseRole, morseConfig)
+                    MorseKeyerManager.shared.handleKeyDown(role: morseRole, config: morseConfig)
+                }
+                return nil
+            }
+            return Unmanaged.passUnretained(event)
+        }
+
+        // Skip macro execution inside Preferences window
+        if isInPreferencesWindow {
+            return Unmanaged.passUnretained(event)
+        }
+
         guard role == .macro else {
             return Unmanaged.passUnretained(event)
         }
 
-        let modifiers = Self.nsModifiers(from: event.flags)
         if let macro = settings.matchingMacro(
             forDeviceID: src.deviceID,
             vendorID: src.vendorID,
@@ -562,22 +626,25 @@ final class MacroExecutionManager: ObservableObject {
 
     // MARK: - Action 1: 输入文本
 
-    private func executeInsertText(_ text: String, directTextInserter: ((String) -> Void)?) {
+    private func executeInsertText(_ rawText: String, directTextInserter: ((String) -> Void)?) {
+        let text = KeyboardMacro.clampedInsertText(rawText)
         guard !text.isEmpty else { return }
+
+        let statusPreview = text.count > 32 ? "\(text.prefix(32))…" : text
 
         if let directTextInserter {
             directTextInserter(text)
-            publishStatus("已输入文本：\(text)", isError: false)
+            publishStatus("已输入文本：\(statusPreview)", isError: false)
             return
         }
 
         let work = { [weak self] in
             if let inserter = self?.activeIMKTextInserter, inserter(text) {
-                self?.publishStatus("已输入文本：\(text)", isError: false)
+                self?.publishStatus("已输入文本：\(statusPreview)", isError: false)
                 return
             }
             Self.postUnicodeTextViaCGEvent(text)
-            self?.publishStatus("已输入文本：\(text)", isError: false)
+            self?.publishStatus("已输入文本：\(statusPreview)", isError: false)
         }
 
         if Thread.isMainThread {
@@ -587,29 +654,97 @@ final class MacroExecutionManager: ObservableObject {
         }
     }
 
-    private static func postUnicodeTextViaCGEvent(_ text: String) {
-        let source = CGEventSource(stateID: .hidSystemState)
-        let utf16Units = Array(text.utf16)
-        // CGEventKeyboardSetUnicodeString supports chunks up to 20 UTF-16 units cleanly across apps
-        let chunkSize = 16
-        var offset = 0
-        while offset < utf16Units.count {
-            let end = min(offset + chunkSize, utf16Units.count)
-            let chunk = Array(utf16Units[offset..<end])
-            if let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
-               let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) {
-                down.setIntegerValueField(.eventSourceUserData, value: syntheticEventMagic)
-                up.setIntegerValueField(.eventSourceUserData, value: syntheticEventMagic)
-                chunk.withUnsafeBufferPointer { buf in
-                    if let base = buf.baseAddress {
-                        down.keyboardSetUnicodeString(stringLength: buf.count, unicodeString: base)
-                        up.keyboardSetUnicodeString(stringLength: buf.count, unicodeString: base)
+    func insertTextViaUnicodeCGEvent(_ text: String) {
+        Self.postUnicodeTextViaCGEvent(text)
+    }
+
+    /// Splits a Unicode string into UTF-16 chunks suitable for `CGEvent.keyboardSetUnicodeString`
+    /// (max 20 UTF-16 code units per event), never splitting extended grapheme clusters
+    /// (emoji, ZWJ sequences, skin-tone modifiers, flags) or UTF-16 surrogate pairs.
+    static func utf16ChunksPreservingGraphemes(
+        from text: String,
+        maxUTF16UnitsPerChunk: Int = 16
+    ) -> [[UniChar]] {
+        let hardLimit = 20
+        let softLimit = max(2, min(maxUTF16UnitsPerChunk, hardLimit))
+        var chunks: [[UniChar]] = []
+        var current: [UniChar] = []
+        current.reserveCapacity(softLimit)
+
+        for char in text {
+            let units = Array(String(char).utf16)
+            guard !units.isEmpty else { continue }
+
+            if units.count <= softLimit {
+                if current.count + units.count > softLimit {
+                    if !current.isEmpty {
+                        chunks.append(current)
+                        current.removeAll(keepingCapacity: true)
                     }
                 }
-                down.post(tap: .cghidEventTap)
-                up.post(tap: .cghidEventTap)
+                current.append(contentsOf: units)
+            } else if units.count <= hardLimit {
+                // Keep a single complex emoji (17..20 UTF-16 units) intact in its own event
+                if !current.isEmpty {
+                    chunks.append(current)
+                    current.removeAll(keepingCapacity: true)
+                }
+                chunks.append(units)
+            } else {
+                // Extremely rare >20-unit grapheme: split along Unicode.Scalar boundaries so surrogate pairs stay intact
+                if !current.isEmpty {
+                    chunks.append(current)
+                    current.removeAll(keepingCapacity: true)
+                }
+                var scalarChunk: [UniChar] = []
+                for scalar in String(char).unicodeScalars {
+                    let sUnits = Array(scalar.utf16)
+                    if scalarChunk.count + sUnits.count > hardLimit && !scalarChunk.isEmpty {
+                        chunks.append(scalarChunk)
+                        scalarChunk.removeAll(keepingCapacity: true)
+                    }
+                    scalarChunk.append(contentsOf: sUnits)
+                }
+                if !scalarChunk.isEmpty {
+                    chunks.append(scalarChunk)
+                }
             }
-            offset = end
+        }
+
+        if !current.isEmpty {
+            chunks.append(current)
+        }
+        return chunks
+    }
+
+    private static func postUnicodeTextViaCGEvent(_ text: String) {
+        let chunks = utf16ChunksPreservingGraphemes(from: text)
+        guard !chunks.isEmpty else { return }
+
+        unicodePostQueue.async {
+            let source = CGEventSource(stateID: .hidSystemState)
+            for (index, chunk) in chunks.enumerated() {
+                if let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
+                   let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) {
+                    // Clear modifier flags so held macro trigger keys (e.g. ⌘/⌥/⌃) do not hijack Unicode insertion
+                    down.flags = []
+                    up.flags = []
+                    down.setIntegerValueField(.eventSourceUserData, value: syntheticEventMagic)
+                    up.setIntegerValueField(.eventSourceUserData, value: syntheticEventMagic)
+                    chunk.withUnsafeBufferPointer { buf in
+                        if let base = buf.baseAddress {
+                            down.keyboardSetUnicodeString(stringLength: buf.count, unicodeString: base)
+                            up.keyboardSetUnicodeString(stringLength: buf.count, unicodeString: base)
+                        }
+                    }
+                    down.post(tap: .cghidEventTap)
+                    up.post(tap: .cghidEventTap)
+                }
+                if chunks.count > 1 && index + 1 < chunks.count {
+                    // Brief spacing preserves strict ordering across apps for multi-chunk 255-char texts
+                    usleep(2_000)
+                }
+            }
         }
     }
 

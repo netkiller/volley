@@ -14,6 +14,7 @@ enum KeyboardInputRole: String, Codable, CaseIterable, Identifiable {
     case english
     case chinese
     case macro
+    case morse
 
     var id: String { rawValue }
 
@@ -25,7 +26,107 @@ enum KeyboardInputRole: String, Codable, CaseIterable, Identifiable {
             return "中文输入"
         case .macro:
             return "宏定义输入"
+        case .morse:
+            return "摩尔斯码"
         }
+    }
+}
+
+enum MorseKeyerMode: String, Codable, CaseIterable, Identifiable {
+    case straight
+    case automatic
+
+    var id: String { rawValue }
+
+    var displayTitle: String {
+        switch self {
+        case .straight:
+            return "手动键"
+        case .automatic:
+            return "自动键"
+        }
+    }
+}
+
+struct MorseKeyBinding: Codable, Equatable {
+    var keyCode: UInt16
+    var hidUsage: UInt32
+    var modifierRawValue: UInt
+    var keyDisplayName: String
+
+    init(
+        keyCode: UInt16,
+        hidUsage: UInt32 = 0,
+        modifierRawValue: UInt = 0,
+        keyDisplayName: String? = nil
+    ) {
+        self.keyCode = keyCode
+        self.hidUsage = hidUsage
+        self.modifierRawValue = modifierRawValue
+        self.keyDisplayName = keyDisplayName
+            ?? HIDKeyMapping.formatShortcut(
+                keyCode: keyCode,
+                modifiers: NSEvent.ModifierFlags(rawValue: modifierRawValue),
+                hidUsage: hidUsage
+            )
+    }
+
+    func matches(keyCode: UInt16, hidUsage: UInt32?, modifiers: NSEvent.ModifierFlags) -> Bool {
+        let modRaw = HIDKeyMapping.normalizedModifierRawValue(modifiers)
+        guard modifierRawValue == modRaw else { return false }
+        if self.keyCode == keyCode {
+            return true
+        }
+        if let hidUsage, hidUsage != 0, self.hidUsage == hidUsage {
+            return true
+        }
+        return false
+    }
+}
+
+struct MorseKeyboardConfig: Codable, Equatable {
+    var mode: MorseKeyerMode
+    /// 手动键：电键按键
+    var straightKey: MorseKeyBinding?
+    /// 拍频（侧音音调），300...2000 Hz
+    var sidetoneFrequencyHz: Int
+    /// 自动键：点键 (.)
+    var dotKey: MorseKeyBinding?
+    /// 自动键：划键 (-)
+    var dashKey: MorseKeyBinding?
+    /// 自动键：速度，5...30 WPM
+    var speedWPM: Int
+
+    init(
+        mode: MorseKeyerMode = .straight,
+        straightKey: MorseKeyBinding? = nil,
+        sidetoneFrequencyHz: Int = 700,
+        dotKey: MorseKeyBinding? = nil,
+        dashKey: MorseKeyBinding? = nil,
+        speedWPM: Int = 15
+    ) {
+        self.mode = mode
+        self.straightKey = straightKey
+        self.sidetoneFrequencyHz = min(2000, max(300, sidetoneFrequencyHz))
+        self.dotKey = dotKey
+        self.dashKey = dashKey
+        self.speedWPM = min(30, max(5, speedWPM))
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case mode, straightKey, sidetoneFrequencyHz, dotKey, dashKey, speedWPM
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.mode = try c.decodeIfPresent(MorseKeyerMode.self, forKey: .mode) ?? .straight
+        self.straightKey = try c.decodeIfPresent(MorseKeyBinding.self, forKey: .straightKey)
+        let hz = try c.decodeIfPresent(Int.self, forKey: .sidetoneFrequencyHz) ?? 700
+        self.sidetoneFrequencyHz = min(2000, max(300, hz))
+        self.dotKey = try c.decodeIfPresent(MorseKeyBinding.self, forKey: .dotKey)
+        self.dashKey = try c.decodeIfPresent(MorseKeyBinding.self, forKey: .dashKey)
+        let wpm = try c.decodeIfPresent(Int.self, forKey: .speedWPM) ?? 15
+        self.speedWPM = min(30, max(5, wpm))
     }
 }
 
@@ -210,6 +311,15 @@ enum MacroFunctionKey: String, Codable, CaseIterable, Identifiable {
 }
 
 struct KeyboardMacro: Codable, Identifiable, Equatable {
+    static let maxInsertTextLength: Int = 255
+
+    /// Clamps macro output text to 255 Unicode characters (extended grapheme clusters),
+    /// preserving all Unicode symbols, surrogate pairs, and multi-codepoint emojis intact.
+    static func clampedInsertText(_ text: String) -> String {
+        guard text.count > maxInsertTextLength else { return text }
+        return String(text.prefix(maxInsertTextLength))
+    }
+
     var id: UUID
     var keyCode: UInt16
     var hidUsage: UInt32
@@ -237,7 +347,7 @@ struct KeyboardMacro: Codable, Identifiable, Equatable {
         self.modifierRawValue = modifierRawValue
         self.keyDisplayName = keyDisplayName
         self.actionType = actionType
-        self.outputText = outputText
+        self.outputText = Self.clampedInsertText(outputText)
         self.functionKeyID = functionKeyID
         self.scriptCommand = scriptCommand
     }
@@ -256,7 +366,7 @@ struct KeyboardMacro: Codable, Identifiable, Equatable {
         self.keyDisplayName = try container.decodeIfPresent(String.self, forKey: .keyDisplayName)
             ?? HIDKeyMapping.formatShortcut(keyCode: self.keyCode, modifiers: NSEvent.ModifierFlags(rawValue: self.modifierRawValue))
         self.actionType = try container.decodeIfPresent(MacroActionType.self, forKey: .actionType) ?? .insertText
-        self.outputText = try container.decodeIfPresent(String.self, forKey: .outputText) ?? ""
+        self.outputText = Self.clampedInsertText(try container.decodeIfPresent(String.self, forKey: .outputText) ?? "")
         self.functionKeyID = try container.decodeIfPresent(String.self, forKey: .functionKeyID) ?? MacroFunctionKey.copy.rawValue
         self.scriptCommand = try container.decodeIfPresent(String.self, forKey: .scriptCommand) ?? ""
     }
@@ -288,6 +398,7 @@ struct KeyboardAssignmentProfile: Codable, Identifiable, Equatable {
     var productID: Int
     var role: KeyboardInputRole
     var macros: [KeyboardMacro]
+    var morseConfig: MorseKeyboardConfig
 
     init(
         id: String,
@@ -295,7 +406,8 @@ struct KeyboardAssignmentProfile: Codable, Identifiable, Equatable {
         vendorID: Int = 0,
         productID: Int = 0,
         role: KeyboardInputRole = .chinese,
-        macros: [KeyboardMacro] = []
+        macros: [KeyboardMacro] = [],
+        morseConfig: MorseKeyboardConfig = MorseKeyboardConfig()
     ) {
         self.id = id
         self.lastKnownName = lastKnownName
@@ -303,6 +415,22 @@ struct KeyboardAssignmentProfile: Codable, Identifiable, Equatable {
         self.productID = productID
         self.role = role
         self.macros = macros
+        self.morseConfig = morseConfig
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, lastKnownName, vendorID, productID, role, macros, morseConfig
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.lastKnownName = try c.decodeIfPresent(String.self, forKey: .lastKnownName) ?? ""
+        self.vendorID = try c.decodeIfPresent(Int.self, forKey: .vendorID) ?? 0
+        self.productID = try c.decodeIfPresent(Int.self, forKey: .productID) ?? 0
+        self.role = try c.decodeIfPresent(KeyboardInputRole.self, forKey: .role) ?? .chinese
+        self.macros = try c.decodeIfPresent([KeyboardMacro].self, forKey: .macros) ?? []
+        self.morseConfig = try c.decodeIfPresent(MorseKeyboardConfig.self, forKey: .morseConfig) ?? MorseKeyboardConfig()
     }
 }
 
@@ -763,7 +891,7 @@ final class VolleySettings: ObservableObject {
             profile.macros[existingIdx].hidUsage = macro.hidUsage
             profile.macros[existingIdx].keyDisplayName = macro.keyDisplayName
             profile.macros[existingIdx].actionType = macro.actionType
-            profile.macros[existingIdx].outputText = macro.outputText
+            profile.macros[existingIdx].outputText = KeyboardMacro.clampedInsertText(macro.outputText)
             profile.macros[existingIdx].functionKeyID = macro.functionKeyID
             profile.macros[existingIdx].scriptCommand = macro.scriptCommand
         } else {
@@ -829,7 +957,7 @@ final class VolleySettings: ObservableObject {
     }
 
     var hasAnySpecialKeyboardAssignment: Bool {
-        keyboardProfiles.values.contains { $0.role == .english || $0.role == .macro }
+        keyboardProfiles.values.contains { $0.role == .english || $0.role == .macro || $0.role == .morse }
     }
 
     var hasAnyMacroKeyboardRule: Bool {
@@ -838,6 +966,70 @@ final class VolleySettings: ObservableObject {
 
     var hasAnyMacroKeyboard: Bool {
         keyboardProfiles.values.contains { $0.role == .macro }
+    }
+
+    var hasAnyMorseKeyboard: Bool {
+        keyboardProfiles.values.contains { $0.role == .morse }
+    }
+
+    func morseConfig(
+        forDeviceID deviceID: String,
+        vendorID: Int = 0,
+        productID: Int = 0,
+        connectedIDs: Set<String> = []
+    ) -> MorseKeyboardConfig {
+        resolvedProfile(
+            forDeviceID: deviceID,
+            vendorID: vendorID,
+            productID: productID,
+            connectedIDs: connectedIDs
+        )?.morseConfig ?? MorseKeyboardConfig()
+    }
+
+    func morseConfig(for device: KeyboardDeviceInfo, connectedIDs: Set<String> = []) -> MorseKeyboardConfig {
+        morseConfig(
+            forDeviceID: device.id,
+            vendorID: device.vendorID,
+            productID: device.productID,
+            connectedIDs: connectedIDs
+        )
+    }
+
+    func updateMorseConfig(
+        for device: KeyboardDeviceInfo,
+        connectedIDs: Set<String> = [],
+        mutate: (inout MorseKeyboardConfig) -> Void
+    ) {
+        var profile: KeyboardAssignmentProfile
+        if let exact = keyboardProfiles[device.id] {
+            profile = exact
+        } else if let fallback = resolvedProfile(
+            forDeviceID: device.id,
+            vendorID: device.vendorID,
+            productID: device.productID,
+            connectedIDs: connectedIDs
+        ) {
+            keyboardProfiles.removeValue(forKey: fallback.id)
+            profile = fallback
+            profile.id = device.id
+        } else {
+            profile = KeyboardAssignmentProfile(
+                id: device.id,
+                lastKnownName: device.displayName,
+                vendorID: device.vendorID,
+                productID: device.productID,
+                role: .morse,
+                macros: [],
+                morseConfig: MorseKeyboardConfig()
+            )
+        }
+        profile.lastKnownName = device.displayName
+        profile.vendorID = device.vendorID
+        profile.productID = device.productID
+        mutate(&profile.morseConfig)
+        profile.morseConfig.sidetoneFrequencyHz = min(2000, max(300, profile.morseConfig.sidetoneFrequencyHz))
+        profile.morseConfig.speedWPM = min(30, max(5, profile.morseConfig.speedWPM))
+        keyboardProfiles[device.id] = profile
     }
 }
 

@@ -797,4 +797,122 @@ struct volleyTests {
         let deduped = KeyboardDeviceManager.deduplicateAndNormalize([unwrappedNKRO, unwrappedBoot])
         #expect(deduped.count == 1)
     }
+
+    @Test func testMorseCodeDecodingTimingAndSettingsPersistence() throws {
+        // 1. ITU Morse code table decoding
+        #expect(MorseCodeTable.decode("...") == "S")
+        #expect(MorseCodeTable.decode("---") == "O")
+        #expect(MorseCodeTable.decode(".-") == "A")
+        #expect(MorseCodeTable.decode("-.-.") == "C")
+        #expect(MorseCodeTable.decode("--.-") == "Q")
+        #expect(MorseCodeTable.decode(".----") == "1")
+        #expect(MorseCodeTable.decode("-----") == "0")
+        #expect(MorseCodeTable.decode("..--..") == "?")
+        #expect(MorseCodeTable.decode("........") == nil)
+        #expect(MorseCodeTable.visualDisplay(for: ".-") == "·−")
+
+        // 2. Straight key adaptive timing
+        var straight = MorseStraightKeyTiming()
+        #expect(straight.classify(pressDurationMs: 85) == .dot)
+        #expect(straight.classify(pressDurationMs: 320) == .dash)
+        #expect(straight.characterGapMs >= 280 && straight.characterGapMs <= 620)
+        #expect(straight.wordGapMs >= 750 && straight.wordGapMs <= 1350)
+
+        // 3. Automatic keyer PARIS timing (5–30 WPM)
+        #expect(MorseAutomaticTiming.unitDurationMs(wpm: 5) == 240.0)
+        #expect(MorseAutomaticTiming.unitDurationMs(wpm: 15) == 80.0)
+        #expect(MorseAutomaticTiming.unitDurationMs(wpm: 30) == 40.0)
+        #expect(MorseAutomaticTiming.elementDurationMs(.dot, wpm: 20) == 60.0)
+        #expect(MorseAutomaticTiming.elementDurationMs(.dash, wpm: 20) == 180.0)
+
+        // 4. Settings persistence & clamping for .morse role
+        let suiteName = "volley.morse.test.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let kbd = try #require(KeyboardDeviceManager.buildFilteredDeviceInfo(
+            primaryUsagePage: 1, primaryUsage: 6,
+            product: "CW Keyer KB", manufacturer: "Volley",
+            vendorID: 0x258A, productID: 0x002A, locationID: 0x140000,
+            serial: "", transport: "USB", isBuiltIn: false
+        ))
+
+        let settings = VolleySettings(defaults: defaults)
+        settings.setKeyboardRole(.morse, for: kbd)
+        settings.updateMorseConfig(for: kbd) { cfg in
+            cfg.mode = .straight
+            cfg.straightKey = MorseKeyBinding(keyCode: 18, hidUsage: 0x1E, modifierRawValue: 0, keyDisplayName: "1")
+            cfg.sidetoneFrequencyHz = 850
+            cfg.dotKey = MorseKeyBinding(keyCode: 18, hidUsage: 0x1E, modifierRawValue: 0, keyDisplayName: "1")
+            cfg.dashKey = MorseKeyBinding(keyCode: 19, hidUsage: 0x1F, modifierRawValue: 0, keyDisplayName: "2")
+            cfg.speedWPM = 20
+        }
+
+        let reloaded = VolleySettings(defaults: defaults)
+        #expect(reloaded.keyboardRole(for: kbd) == .morse)
+        #expect(reloaded.hasAnyMorseKeyboard)
+        let cfg = reloaded.morseConfig(for: kbd)
+        #expect(cfg.mode == .straight)
+        #expect(cfg.straightKey?.matches(keyCode: 18, hidUsage: 0x1E, modifiers: []) == true)
+        #expect(cfg.sidetoneFrequencyHz == 850)
+        #expect(cfg.dotKey?.matches(keyCode: 18, hidUsage: 0x1E, modifiers: []) == true)
+        #expect(cfg.dashKey?.matches(keyCode: 19, hidUsage: 0x1F, modifiers: []) == true)
+        #expect(cfg.speedWPM == 20)
+
+        // Bounds clamping: sidetone 300...2000 Hz, speed 5...30 WPM
+        reloaded.updateMorseConfig(for: kbd) { c in
+            c.sidetoneFrequencyHz = 5000
+            c.speedWPM = 100
+        }
+        #expect(reloaded.morseConfig(for: kbd).sidetoneFrequencyHz == 2000)
+        #expect(reloaded.morseConfig(for: kbd).speedWPM == 30)
+    }
+
+    @Test func testMacroInsertText255LimitAndUnicodeEmojiChunking() throws {
+        // 1. 255-character clamping respects Swift Character (extended grapheme cluster) boundaries
+        let mixedUnit = "你😀👨‍👩‍👧‍👦👍🏽🇨🇳★→∑" // 8 extended grapheme clusters
+        let longText = String(repeating: mixedUnit, count: 40) // 320 characters
+        #expect(longText.count == 320)
+
+        let clamped = KeyboardMacro.clampedInsertText(longText)
+        #expect(clamped.count == KeyboardMacro.maxInsertTextLength)
+        #expect(clamped == String(longText.prefix(255)))
+
+        // KeyboardMacro initializer & Codable round-trip both enforce 255 characters and preserve all Unicode/Emoji
+        let macro = KeyboardMacro(
+            keyCode: 18,
+            keyDisplayName: "1",
+            actionType: .insertText,
+            outputText: longText
+        )
+        #expect(macro.outputText.count == 255)
+        let encoded = try JSONEncoder().encode(macro)
+        let decoded = try JSONDecoder().decode(KeyboardMacro.self, from: encoded)
+        #expect(decoded.outputText == clamped)
+
+        // 2. Grapheme-preserving UTF-16 chunking never splits surrogate pairs or ZWJ emojis and round-trips exactly
+        let chunks = MacroExecutionManager.utf16ChunksPreservingGraphemes(from: clamped)
+        #expect(!chunks.isEmpty)
+        var reconstructed = ""
+        for chunk in chunks {
+            #expect(chunk.count >= 1 && chunk.count <= 20)
+            // Every chunk must decode as valid standalone UTF-16 (no orphaned lead/trail surrogate)
+            let piece = String(decoding: chunk, as: UTF16.self)
+            #expect(!piece.contains("\u{FFFD}"))
+            reconstructed += piece
+        }
+        #expect(reconstructed == clamped)
+
+        // Also check specific boundary where a 2-unit emoji sits right across a 16-unit boundary
+        let boundaryTest = "123456789012345😀👨‍👩‍👧‍👦🚀❤️🇨🇳"
+        let boundaryChunks = MacroExecutionManager.utf16ChunksPreservingGraphemes(from: boundaryTest, maxUTF16UnitsPerChunk: 16)
+        #expect(boundaryChunks.count >= 2)
+        for chunk in boundaryChunks {
+            #expect(chunk.count <= 20)
+            let piece = String(decoding: chunk, as: UTF16.self)
+            #expect(!piece.contains("\u{FFFD}"))
+        }
+        let rebuilt = boundaryChunks.map { String(decoding: $0, as: UTF16.self) }.joined()
+        #expect(rebuilt == boundaryTest)
+    }
 }
