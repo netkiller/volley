@@ -760,11 +760,32 @@ final class VolleySettings: ObservableObject {
         }
 
         if let data = defaults.data(forKey: Keys.keyboardProfiles),
-           let decoded = try? JSONDecoder().decode([String: KeyboardAssignmentProfile].self, from: data) {
+           var decoded = try? JSONDecoder().decode([String: KeyboardAssignmentProfile].self, from: data) {
+            // Built-in Mac keyboards are locked to default input (.chinese) so users never lock themselves out
+            var didSanitizeBuiltIn = false
+            for (key, var profile) in decoded where Self.isBuiltInKeyboardProfile(profile) {
+                if profile.role != .chinese {
+                    profile.role = .chinese
+                    decoded[key] = profile
+                    didSanitizeBuiltIn = true
+                }
+            }
             self.keyboardProfiles = decoded
+            if didSanitizeBuiltIn, let encoded = try? JSONEncoder().encode(decoded) {
+                defaults.set(encoded, forKey: Keys.keyboardProfiles)
+            }
         } else {
             self.keyboardProfiles = [:]
         }
+    }
+
+    /// Returns `true` if a persisted keyboard profile belongs to the Mac's built-in internal keyboard.
+    static func isBuiltInKeyboardProfile(_ profile: KeyboardAssignmentProfile) -> Bool {
+        let lower = profile.lastKnownName.lowercased()
+        if lower.contains("internal keyboard") || lower.contains("apple internal") {
+            return true
+        }
+        return profile.vendorID == 0 && profile.productID == 0
     }
 
     // MARK: - Per-Keyboard Assignment & Macro Helpers
@@ -797,16 +818,29 @@ final class VolleySettings: ObservableObject {
         productID: Int = 0,
         connectedIDs: Set<String> = []
     ) -> KeyboardInputRole {
-        resolvedProfile(
+        if vendorID == 0 && productID == 0 {
+            return .chinese
+        }
+        guard let profile = resolvedProfile(
             forDeviceID: deviceID,
             vendorID: vendorID,
             productID: productID,
             connectedIDs: connectedIDs
-        )?.role ?? .chinese
+        ) else {
+            return .chinese
+        }
+        if Self.isBuiltInKeyboardProfile(profile) {
+            return .chinese
+        }
+        return profile.role
     }
 
     func keyboardRole(for device: KeyboardDeviceInfo, connectedIDs: Set<String> = []) -> KeyboardInputRole {
-        keyboardRole(
+        // Built-in keyboard is permanently locked to default input and cannot be reassigned
+        if device.isBuiltIn {
+            return .chinese
+        }
+        return keyboardRole(
             forDeviceID: device.id,
             vendorID: device.vendorID,
             productID: device.productID,
@@ -815,6 +849,14 @@ final class VolleySettings: ObservableObject {
     }
 
     func setKeyboardRole(_ role: KeyboardInputRole, for device: KeyboardDeviceInfo, connectedIDs: Set<String> = []) {
+        // Disallow changing the built-in keyboard's role
+        guard !device.isBuiltIn else {
+            if var existing = keyboardProfiles[device.id], existing.role != .chinese {
+                existing.role = .chinese
+                keyboardProfiles[device.id] = existing
+            }
+            return
+        }
         var profile: KeyboardAssignmentProfile
         if let exact = keyboardProfiles[device.id] {
             profile = exact
@@ -968,19 +1010,27 @@ final class VolleySettings: ObservableObject {
     }
 
     var hasAnySpecialKeyboardAssignment: Bool {
-        keyboardProfiles.values.contains { $0.role == .english || $0.role == .macro || $0.role == .morse }
+        keyboardProfiles.values.contains {
+            !Self.isBuiltInKeyboardProfile($0) && ($0.role == .english || $0.role == .macro || $0.role == .morse)
+        }
     }
 
     var hasAnyMacroKeyboardRule: Bool {
-        keyboardProfiles.values.contains { $0.role == .macro && !$0.macros.isEmpty }
+        keyboardProfiles.values.contains {
+            !Self.isBuiltInKeyboardProfile($0) && $0.role == .macro && !$0.macros.isEmpty
+        }
     }
 
     var hasAnyMacroKeyboard: Bool {
-        keyboardProfiles.values.contains { $0.role == .macro }
+        keyboardProfiles.values.contains {
+            !Self.isBuiltInKeyboardProfile($0) && $0.role == .macro
+        }
     }
 
     var hasAnyMorseKeyboard: Bool {
-        keyboardProfiles.values.contains { $0.role == .morse }
+        keyboardProfiles.values.contains {
+            !Self.isBuiltInKeyboardProfile($0) && $0.role == .morse
+        }
     }
 
     func morseConfig(

@@ -628,7 +628,15 @@ struct volleyTests {
         let settings = VolleySettings(defaults: defaults)
         #expect(settings.keyboardRole(for: builtIn!) == .chinese) // default
 
-        settings.setKeyboardRole(.english, for: builtIn!)
+        let extEnglish = try #require(KeyboardDeviceManager.buildFilteredDeviceInfo(
+            primaryUsagePage: 1, primaryUsage: 6,
+            product: "Logitech MX Keys", manufacturer: "Logitech",
+            vendorID: 0x046D, productID: 0xC52B, locationID: 0x03300000,
+            serial: "", transport: "USB", isBuiltIn: false
+        ))
+
+        settings.setKeyboardRole(.english, for: builtIn!) // built-in keyboard stays locked to default (.chinese)
+        settings.setKeyboardRole(.english, for: extEnglish)
         settings.setKeyboardRole(.macro, for: kbdA1)
 
         let macro1 = KeyboardMacro(
@@ -661,7 +669,8 @@ struct volleyTests {
 
         // Reload from UserDefaults to verify persistence
         let reloaded = VolleySettings(defaults: defaults)
-        #expect(reloaded.keyboardRole(for: builtIn!) == .english)
+        #expect(reloaded.keyboardRole(for: builtIn!) == .chinese)
+        #expect(reloaded.keyboardRole(for: extEnglish) == .english)
         #expect(reloaded.keyboardRole(for: kbdA1) == .macro)
         #expect(reloaded.macros(forDeviceID: kbdA1.id).count == 2)
 
@@ -1065,5 +1074,44 @@ struct volleyTests {
         """
         let parsedCustom = EnglishLexiconFileParser.parse(content: customText)
         #expect(parsedCustom == ["defmodule", "SELECT * FROM users", "docker compose logs -f"])
+    }
+
+    @Test func testBuiltInKeyboardCannotChangeRole() throws {
+        let suiteName = "volley.builtin.lock.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let builtIn = try #require(KeyboardDeviceManager.buildFilteredDeviceInfo(
+            primaryUsagePage: 1, primaryUsage: 6,
+            product: "Apple Internal Keyboard / Trackpad", manufacturer: "Apple",
+            vendorID: 0, productID: 0, locationID: 0x6F,
+            serial: "", transport: "SPI", isBuiltIn: true
+        ))
+        #expect(builtIn.isBuiltIn)
+
+        // Seed legacy persisted UserDefaults with built-in keyboard mistakenly assigned to .morse
+        let badProfile = KeyboardAssignmentProfile(
+            id: builtIn.id,
+            lastKnownName: builtIn.displayName,
+            vendorID: 0,
+            productID: 0,
+            role: .morse
+        )
+        let encoded = try JSONEncoder().encode([builtIn.id: badProfile])
+        defaults.set(encoded, forKey: "volley.keyboardProfiles")
+
+        // Reloading VolleySettings automatically restores built-in keyboard to default (.chinese)
+        let settings = VolleySettings(defaults: defaults)
+        #expect(settings.keyboardRole(for: builtIn) == .chinese)
+        #expect(!settings.hasAnyMorseKeyboard)
+        #expect(!settings.hasAnyMacroKeyboard)
+
+        // Attempting to change built-in keyboard role is ignored
+        settings.setKeyboardRole(.morse, for: builtIn)
+        #expect(settings.keyboardRole(for: builtIn) == .chinese)
+        settings.setKeyboardRole(.macro, for: builtIn)
+        #expect(settings.keyboardRole(for: builtIn) == .chinese)
+        settings.setKeyboardRole(.english, for: builtIn)
+        #expect(settings.keyboardRole(for: builtIn) == .chinese)
     }
 }

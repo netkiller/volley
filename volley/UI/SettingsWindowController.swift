@@ -1794,7 +1794,11 @@ private struct SettingsRootView: View {
             settings.keyboardRole(for: $0, connectedIDs: connectedIDs) == .morse
         }
         let disconnectedConfiguredProfiles = settings.keyboardProfiles.values
-            .filter { !connectedIDs.contains($0.id) && ($0.role != .chinese || !$0.macros.isEmpty) }
+            .filter {
+                !connectedIDs.contains($0.id)
+                    && !VolleySettings.isBuiltInKeyboardProfile($0)
+                    && ($0.role != .chinese || !$0.macros.isEmpty)
+            }
             .sorted { $0.lastKnownName.localizedCaseInsensitiveCompare($1.lastKnownName) == .orderedAscending }
 
         return Form {
@@ -2011,14 +2015,31 @@ private struct SettingsRootView: View {
 
             Spacer(minLength: 8)
 
-            Picker("分配模式", selection: roleBinding) {
-                ForEach(KeyboardInputRole.allCases) { role in
-                    Text(role.displayTitle).tag(role)
+            if device.isBuiltIn {
+                HStack(spacing: 4) {
+                    Image(systemName: "lock.fill")
+                        .font(.system(size: 10))
+                    Text("默认输入（锁定）")
+                        .font(.system(size: 11.5, weight: .medium))
                 }
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Color.secondary.opacity(0.10))
+                )
+                .help("内置键盘固定用于默认常规输入，不允许更改用途")
+            } else {
+                Picker("分配模式", selection: roleBinding) {
+                    ForEach(KeyboardInputRole.allCases) { role in
+                        Text(role.displayTitle).tag(role)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .frame(width: 126)
             }
-            .labelsHidden()
-            .pickerStyle(.menu)
-            .frame(width: 126)
         }
         .padding(.vertical, 2)
     }

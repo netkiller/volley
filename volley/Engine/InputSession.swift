@@ -180,6 +180,11 @@ public nonisolated final class InputSession {
         }
     }
 
+    public func moveSelection(by delta: Int) {
+        guard !candidates.isEmpty else { return }
+        selectedIndex = min(max(0, selectedIndex + delta), candidates.count - 1)
+    }
+
     public func previousPage() {
         guard !candidates.isEmpty else { return }
         let targetPage = max(0, currentPage - 1)
@@ -210,6 +215,13 @@ public nonisolated final class InputSession {
             return nil
         }
         return commitCandidate(atAbsoluteIndex: absIndex)
+    }
+
+    public func commitCandidate(atIndex absoluteIndex: Int) -> CommitResult? {
+        guard absoluteIndex >= 0, absoluteIndex < candidates.count else {
+            return nil
+        }
+        return commitCandidate(atAbsoluteIndex: absoluteIndex)
     }
 
     public func commitRawBuffer() -> CommitResult {
