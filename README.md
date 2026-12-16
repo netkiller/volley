@@ -111,6 +111,10 @@ Volley 速录内置精简版 `llama-server`（Apple Silicon Metal GPU 加速）�
 
 <img src="image/macro.png" alt="Volley 速录键盘分配与宏定义输入" width="600" />
 
+** 宏命令技巧 **
+
+除了运行 shell 也可以打开应用，例如：open /Applications/IntelliJ\ IDEA.app，就是打开 IntelliJ IDEA 编程工具
+
 ### 4. 摩尔斯码使用方法
 
 将目标键盘切换为 **「摩尔斯码」** 后，下方会展开 **「摩尔斯码设置」** 面板，支持标准国际摩尔斯码（`A–Z`、`0–9` 及常用标点）的实时侧音发报、光标处实时点划预览（如 `·−[A]`）与自动译码上屏：
