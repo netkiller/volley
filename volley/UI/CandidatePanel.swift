@@ -3,8 +3,8 @@
 //  volley
 //
 //  Native macOS-style single-row floating candidate bar (no pinyin header above)
-//  with downward-expanding 5 × N matrix grid for additional words & characters,
-//  plus brief mode indicator HUD.
+//  with downward-expanding 5 × N matrix grid (5 visible rows × pageSize columns,
+//  no 1-5 index badges when expanded), plus brief mode indicator HUD.
 //
 
 import AppKit
@@ -12,31 +12,31 @@ import Combine
 import SwiftUI
 
 final class CandidateViewModel: ObservableObject {
-    static let gridColumns: Int = 5
+    static let expandedVisibleRows: Int = 5
 
     @Published var allCandidates: [Candidate] = []
     @Published var pageCandidates: [Candidate] = []
+    @Published var columnsPerRow: Int = 5
     @Published var selectedIndex: Int = 0
     @Published var highlightedIndexInPage: Int = 0
     @Published var isExpanded: Bool = false
+    @Published var activeTab: CandidatePanelTab = .candidates
+    @Published var unicodeSymbols: [String] = []
+    @Published var selectedSymbolIndex: Int = 0
 
     var onSelectIndexInPage: ((Int) -> Void)?
     var onSelectAbsoluteIndex: ((Int) -> Void)?
+    var onSelectTab: ((CandidatePanelTab) -> Void)?
+    var onSelectUnicodeSymbol: ((String) -> Void)?
     var onToggleExpanded: (() -> Void)?
-
-    var hasMoreCandidates: Bool {
-        allCandidates.count > pageCandidates.count && !pageCandidates.isEmpty
-    }
 }
 
 private struct CandidateBarView: View {
     @ObservedObject var model: CandidateViewModel
 
-    private let columns = CandidateViewModel.gridColumns
-
     var body: some View {
         Group {
-            if model.isExpanded && !model.allCandidates.isEmpty {
+            if model.isExpanded {
                 expandedMatrixView
             } else {
                 compactSingleRowView
@@ -74,142 +74,247 @@ private struct CandidateBarView: View {
                 .buttonStyle(.plain)
             }
 
-            if model.hasMoreCandidates {
-                Rectangle()
-                    .fill(Color.secondary.opacity(0.22))
-                    .frame(width: 0.75, height: 18)
-                    .padding(.horizontal, 2)
+            Rectangle()
+                .fill(Color.secondary.opacity(0.22))
+                .frame(width: 0.75, height: 18)
+                .padding(.horizontal, 2)
 
-                Button {
-                    model.onToggleExpanded?()
-                } label: {
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 24, height: 24)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help("向下展开更多候选词 (↓)")
+            Button {
+                model.onToggleExpanded?()
+            } label: {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .help("向下展开 5×n 候选词、表情符号与 Unicode 字符 (↓)")
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 5)
     }
 
-    // MARK: - Expanded: Downward 5 × N Matrix Grid
+    // MARK: - Expanded: Downward 5 × N Matrix Grid + Right Category Rail (Emoji / Symbols / Flags / Unicode)
 
     private var expandedMatrixView: some View {
-        let totalCount = model.allCandidates.count
-        let rowCount = (totalCount + columns - 1) / columns
-        let activeRow = min(max(0, model.selectedIndex / columns), max(0, rowCount - 1))
-        let maxVisibleRows = min(rowCount, 6)
-        let rowHeight: CGFloat = 34
-        let listHeight = CGFloat(maxVisibleRows) * rowHeight + CGFloat(max(0, maxVisibleRows - 1)) * 3
+        let columns = max(1, model.columnsPerRow)
+        let visibleRows = CandidateViewModel.expandedVisibleRows
+        let rowHeight: CGFloat = 32
+        let rowSpacing: CGFloat = 3
+        let colSpacing: CGFloat = 4
+        let listHeight = CGFloat(visibleRows) * rowHeight + CGFloat(max(0, visibleRows - 1)) * rowSpacing + 4
 
-        // Size columns cleanly based on longest visible candidate (keeps 5 columns crisp and aligned)
-        let maxChars = model.allCandidates.prefix(30).map(\.text.count).max() ?? 2
+        let isUnicodeTab: Bool
+        let isEmojiStyle: Bool
+        let totalCount: Int
+        let currentIndex: Int
+        switch model.activeTab {
+        case .candidates:
+            isUnicodeTab = false
+            isEmojiStyle = false
+            totalCount = model.allCandidates.count
+            currentIndex = model.selectedIndex
+        case .unicode(let category):
+            isUnicodeTab = true
+            isEmojiStyle = category.isEmojiStyle
+            totalCount = model.unicodeSymbols.count
+            currentIndex = model.selectedSymbolIndex
+        }
+
+        let rowCount = max(1, (totalCount + columns - 1) / columns)
+        let activeRow = min(max(0, currentIndex / columns), max(0, rowCount - 1))
+
+        // Keep cell width anchored to the current candidates so switching tabs never shifts the panel under the pointer
+        let sampleCount = columns * visibleRows
+        let maxChars = model.allCandidates.prefix(sampleCount).map(\.text.count).max() ?? 2
         let cellWidth: CGFloat = {
             switch maxChars {
-            case 0...1: return 54
-            case 2: return 68
-            case 3: return 82
-            case 4: return 96
-            default: return 112
+            case 0...1: return 40
+            case 2: return 54
+            case 3: return 68
+            case 4: return 82
+            default: return 96
             }
         }()
-        let gridWidth = cellWidth * CGFloat(columns) + CGFloat(columns - 1) * 4
+        let cellOuterWidth = cellWidth + 12
+        let gridWidth = cellOuterWidth * CGFloat(columns) + CGFloat(columns - 1) * colSpacing
 
         return HStack(alignment: .top, spacing: 0) {
             ScrollViewReader { proxy in
-                ScrollView(.vertical, showsIndicators: rowCount > maxVisibleRows) {
-                    LazyVStack(alignment: .leading, spacing: 3) {
+                ScrollView(.vertical, showsIndicators: rowCount > visibleRows) {
+                    LazyVStack(alignment: .leading, spacing: rowSpacing) {
                         ForEach(0..<rowCount, id: \.self) { rowIdx in
                             let rowStart = rowIdx * columns
                             let rowEnd = min(rowStart + columns, totalCount)
-                            let isActiveRow = (rowIdx == activeRow)
 
-                            HStack(spacing: 4) {
+                            HStack(spacing: colSpacing) {
                                 ForEach(0..<columns, id: \.self) { colIdx in
                                     let absIdx = rowStart + colIdx
                                     if absIdx < rowEnd {
-                                        let candidate = model.allCandidates[absIdx]
-                                        let isSelected = (absIdx == model.selectedIndex)
-                                        Button {
-                                            model.onSelectAbsoluteIndex?(absIdx)
-                                        } label: {
-                                            HStack(alignment: .firstTextBaseline, spacing: 3) {
-                                                if isActiveRow {
-                                                    Text("\(colIdx + 1)")
-                                                        .font(.system(size: 11, weight: .medium).monospacedDigit())
-                                                        .foregroundStyle(isSelected ? Color.white.opacity(0.85) : .secondary)
-                                                }
+                                        if isUnicodeTab {
+                                            let symbol = model.unicodeSymbols[absIdx]
+                                            let isSelected = (absIdx == model.selectedSymbolIndex)
+                                            Button {
+                                                model.onSelectUnicodeSymbol?(symbol)
+                                            } label: {
+                                                Text(symbol)
+                                                    .font(.system(size: isEmojiStyle ? 20 : 16.5, weight: .regular))
+                                                    .foregroundStyle(isSelected ? Color.white : .primary)
+                                                    .lineLimit(1)
+                                                    .minimumScaleFactor(0.7)
+                                                    .frame(width: cellWidth, height: rowHeight - 2, alignment: .center)
+                                                    .padding(.horizontal, 6)
+                                                    .background(
+                                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                                            .fill(isSelected ? Color.accentColor : Color.clear)
+                                                    )
+                                                    .contentShape(Rectangle())
+                                            }
+                                            .buttonStyle(.plain)
+                                        } else {
+                                            let candidate = model.allCandidates[absIdx]
+                                            let isSelected = (absIdx == model.selectedIndex)
+                                            Button {
+                                                model.onSelectAbsoluteIndex?(absIdx)
+                                            } label: {
                                                 Text(candidate.text)
                                                     .font(.system(size: 15.5, weight: isSelected ? .medium : .regular))
                                                     .foregroundStyle(isSelected ? Color.white : .primary)
                                                     .lineLimit(1)
                                                     .truncationMode(.tail)
+                                                    .frame(width: cellWidth, height: rowHeight - 2, alignment: .center)
+                                                    .padding(.horizontal, 6)
+                                                    .background(
+                                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                                            .fill(isSelected ? Color.accentColor : Color.clear)
+                                                    )
+                                                    .contentShape(Rectangle())
                                             }
-                                            .frame(width: cellWidth, height: rowHeight - 4, alignment: .leading)
-                                            .padding(.horizontal, 6)
-                                            .background(
-                                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                                    .fill(isSelected ? Color.accentColor : Color.clear)
-                                            )
-                                            .contentShape(Rectangle())
+                                            .buttonStyle(.plain)
                                         }
-                                        .buttonStyle(.plain)
                                     } else {
                                         Color.clear
-                                            .frame(width: cellWidth + 12, height: rowHeight - 4)
+                                            .frame(width: cellOuterWidth, height: rowHeight - 2)
                                     }
                                 }
                             }
-                            .padding(.vertical, 2)
-                            .background(
-                                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                    .fill(isActiveRow ? Color.secondary.opacity(0.08) : Color.clear)
-                            )
+                            .frame(height: rowHeight)
                             .id(rowIdx)
                         }
                     }
                     .padding(.vertical, 2)
-                    .padding(.trailing, rowCount > maxVisibleRows ? 10 : 0)
+                    .padding(.trailing, 10)
                 }
                 .frame(
-                    width: gridWidth + CGFloat(columns) * 12 + (rowCount > maxVisibleRows ? 12 : 0),
-                    height: listHeight + 6
+                    width: gridWidth + 12,
+                    height: listHeight
                 )
+                .onAppear {
+                    if activeRow > 0 {
+                        proxy.scrollTo(activeRow, anchor: .center)
+                    }
+                }
                 .onChange(of: activeRow) { _, targetRow in
                     proxy.scrollTo(targetRow, anchor: .center)
+                }
+                .onChange(of: model.activeTab) { _, _ in
+                    proxy.scrollTo(0, anchor: .top)
                 }
             }
 
             Rectangle()
                 .fill(Color.secondary.opacity(0.22))
-                .frame(width: 0.75)
-                .padding(.vertical, 6)
+                .frame(width: 0.75, height: listHeight - 4)
+                .padding(.vertical, 2)
                 .padding(.horizontal, 4)
 
-            VStack(spacing: 4) {
-                Button {
-                    model.onToggleExpanded?()
-                } label: {
-                    Image(systemName: "chevron.up")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 24, height: 24)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help("收起为单行候选栏")
-
-                Spacer(minLength: 0)
-            }
-            .padding(.top, 5)
+            rightCategoryRail(totalHeight: listHeight)
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
+    }
+
+    private func rightCategoryRail(totalHeight: CGFloat) -> some View {
+        let railWidth: CGFloat = 62
+        return VStack(spacing: 4) {
+            Button {
+                model.onToggleExpanded?()
+            } label: {
+                Image(systemName: "chevron.up")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: railWidth, height: 22)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("收起为单行候选栏")
+
+            Rectangle()
+                .fill(Color.secondary.opacity(0.18))
+                .frame(width: railWidth - 8, height: 0.75)
+
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(spacing: 2) {
+                    categoryTabButton(
+                        tab: .candidates,
+                        icon: "词",
+                        title: "候选",
+                        tooltip: "返回候选词/字 (5×n)",
+                        isEmojiIcon: false,
+                        width: railWidth
+                    )
+                    ForEach(UnicodeSymbolCategoryID.allCases) { category in
+                        categoryTabButton(
+                            tab: .unicode(category),
+                            icon: category.iconText,
+                            title: category.shortTitle,
+                            tooltip: category.tooltip,
+                            isEmojiIcon: category.isEmojiStyle,
+                            width: railWidth
+                        )
+                    }
+                }
+                .padding(.vertical, 1)
+            }
+            .frame(width: railWidth, height: max(40, totalHeight - 31))
+        }
+        .frame(width: railWidth, height: totalHeight, alignment: .top)
+    }
+
+    private func categoryTabButton(
+        tab: CandidatePanelTab,
+        icon: String,
+        title: String,
+        tooltip: String,
+        isEmojiIcon: Bool,
+        width: CGFloat
+    ) -> some View {
+        let isActive = (model.activeTab == tab)
+        return Button {
+            model.onSelectTab?(tab)
+        } label: {
+            HStack(spacing: 4) {
+                Text(icon)
+                    .font(.system(size: isEmojiIcon ? 12 : 11, weight: .medium))
+                    .frame(width: 18, alignment: .center)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                Text(title)
+                    .font(.system(size: 11.5, weight: isActive ? .semibold : .regular))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(isActive ? Color.white : .primary)
+            .frame(width: width - 2, height: 22, alignment: .leading)
+            .padding(.horizontal, 4)
+            .background(
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .fill(isActive ? Color.accentColor : Color.clear)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(tooltip)
     }
 }
 
@@ -265,26 +370,39 @@ final class CandidatePanelController {
     func update(
         allCandidates: [Candidate],
         pageCandidates: [Candidate],
+        pageSize: Int,
         selectedIndex: Int,
         highlightedIndexInPage: Int,
         isExpanded: Bool,
+        activeTab: CandidatePanelTab,
+        unicodeSymbols: [String],
+        selectedSymbolIndex: Int,
         cursorRect: NSRect,
         onSelectIndexInPage: @escaping (Int) -> Void,
         onSelectAbsoluteIndex: @escaping (Int) -> Void,
+        onSelectTab: @escaping (CandidatePanelTab) -> Void,
+        onSelectUnicodeSymbol: @escaping (String) -> Void,
         onToggleExpanded: @escaping () -> Void
     ) {
-        guard !pageCandidates.isEmpty else {
+        guard !pageCandidates.isEmpty || (isExpanded && activeTab != .candidates && !unicodeSymbols.isEmpty) else {
             hide()
             return
         }
 
+        let cols = max(1, pageSize)
         viewModel.allCandidates = allCandidates
         viewModel.pageCandidates = pageCandidates
+        viewModel.columnsPerRow = cols
         viewModel.selectedIndex = min(max(0, selectedIndex), max(0, allCandidates.count - 1))
         viewModel.highlightedIndexInPage = highlightedIndexInPage
-        viewModel.isExpanded = isExpanded && allCandidates.count > pageCandidates.count
+        viewModel.isExpanded = isExpanded
+        viewModel.activeTab = isExpanded ? activeTab : .candidates
+        viewModel.unicodeSymbols = unicodeSymbols
+        viewModel.selectedSymbolIndex = min(max(0, selectedSymbolIndex), max(0, unicodeSymbols.count - 1))
         viewModel.onSelectIndexInPage = onSelectIndexInPage
         viewModel.onSelectAbsoluteIndex = onSelectAbsoluteIndex
+        viewModel.onSelectTab = onSelectTab
+        viewModel.onSelectUnicodeSymbol = onSelectUnicodeSymbol
         viewModel.onToggleExpanded = onToggleExpanded
 
         hostingView.layoutSubtreeIfNeeded()
@@ -303,6 +421,8 @@ final class CandidatePanelController {
 
     func hide() {
         viewModel.isExpanded = false
+        viewModel.activeTab = .candidates
+        viewModel.selectedSymbolIndex = 0
         if panel.isVisible {
             panel.orderOut(nil)
         }

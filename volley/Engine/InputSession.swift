@@ -283,13 +283,13 @@ public nonisolated final class InputSession {
                 forTokens: tokens,
                 scheme: scheme,
                 allowChordAutoReorder: enableChordAutoReorder,
-                maxCount: 80,
+                maxCount: 90,
                 useUserMemory: enableUserLearning
             )
         case .quanpin:
             result = engine.candidates(
                 forQuanpin: rawBuffer,
-                maxCount: 80,
+                maxCount: 90,
                 useUserMemory: enableUserLearning
             )
         }

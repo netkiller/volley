@@ -1114,4 +1114,38 @@ struct volleyTests {
         settings.setKeyboardRole(.english, for: builtIn)
         #expect(settings.keyboardRole(for: builtIn) == .chinese)
     }
+
+    @Test func testUnicodeSymbolCatalogCoverage() {
+        for category in UnicodeSymbolCategoryID.allCases {
+            let items = UnicodeSymbolCatalog.items(for: category)
+            #expect(!items.isEmpty, "Category \(category.rawValue) should not be empty")
+            #expect(Set(items).count == items.count, "Category \(category.rawValue) should be deduplicated")
+        }
+
+        let emojis = UnicodeSymbolCatalog.items(for: .emoji)
+        #expect(emojis.contains("😀"))
+        #expect(emojis.count >= 200)
+
+        let flags = UnicodeSymbolCatalog.items(for: .flags)
+        #expect(flags.contains("🇨🇳"))
+        #expect(flags.contains("🇺🇸"))
+        #expect(flags.contains("🏳️‍🌈"))
+        #expect(flags.count >= 200)
+
+        let symbols = UnicodeSymbolCatalog.items(for: .symbols)
+        #expect(symbols.contains("★"))
+        #expect(symbols.contains("⌘"))
+
+        let math = UnicodeSymbolCatalog.items(for: .math)
+        #expect(math.contains("∑"))
+        #expect(math.contains("∞"))
+
+        let numbers = UnicodeSymbolCatalog.items(for: .numbers)
+        #expect(numbers.contains("①"))
+        #expect(numbers.contains("Ⅰ"))
+
+        let letters = UnicodeSymbolCatalog.items(for: .letters)
+        #expect(letters.contains("ā"))
+        #expect(letters.contains("α"))
+    }
 }

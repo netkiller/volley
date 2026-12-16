@@ -74,8 +74,26 @@ final class VolleyInputController: IMKInputController {
     private var lastActiveKeyboardDeviceID: String? = nil
     private var lastActiveKeyboardRole: KeyboardInputRole? = nil
 
-    // Tracks whether the Chinese candidate bar is expanded downward into a 5 × N matrix
+    // Tracks whether the Chinese candidate bar is expanded downward into a 5 × N matrix (and active right-rail tab)
     private var isCandidateGridExpanded: Bool = false
+    private var activeExpandedTab: CandidatePanelTab = .candidates
+    private var selectedSymbolIndex: Int = 0
+
+    private func resetExpandedCandidateState() {
+        isCandidateGridExpanded = false
+        activeExpandedTab = .candidates
+        selectedSymbolIndex = 0
+    }
+
+    private func commitUnicodeSymbol(_ symbol: String, session: InputSession, client: IMKTextInput) {
+        clearChordTracking()
+        resetExpandedCandidateState()
+        session.clear()
+        clearMarkedText(client: client)
+        CandidatePanelController.shared.hide()
+        insertCommittedText(symbol, client: client)
+        completionContextBuffer.append(symbol)
+    }
 
     // MARK: - Mode & Settings Helpers
 
@@ -581,7 +599,7 @@ final class VolleyInputController: IMKInputController {
         dismissEnglishPredictions(clearBuffer: true)
         completionContextBuffer.clear()
         lastCapsLockOn = NSEvent.modifierFlags.contains(.capsLock)
-        isCandidateGridExpanded = false
+        resetExpandedCandidateState()
         CandidatePanelController.shared.hide()
 
         MacroExecutionManager.shared.activeIMKTextInserter = { [weak self] text in
@@ -650,7 +668,7 @@ final class VolleyInputController: IMKInputController {
             session?.clear()
         }
         shiftPressedAlone = false
-        isCandidateGridExpanded = false
+        resetExpandedCandidateState()
         CandidatePanelController.shared.hide()
         super.deactivateServer(sender)
     }
@@ -667,9 +685,11 @@ final class VolleyInputController: IMKInputController {
         }
 
         guard let session, session.isComposing else {
+            resetExpandedCandidateState()
             CandidatePanelController.shared.hide()
             return
         }
+        resetExpandedCandidateState()
         let result = session.commitHighlightedCandidate()
         session.clear()
         if let textClient {
@@ -1355,10 +1375,82 @@ final class VolleyInputController: IMKInputController {
         }
 
         // MARK: Currently Composing
+        if isCandidateGridExpanded, case .unicode(let category) = activeExpandedTab {
+            let symbols = UnicodeSymbolCatalog.items(for: category)
+            let cols = max(1, session.pageSize)
+            let pageStep = cols * CandidateViewModel.expandedVisibleRows
+            switch keyCode {
+            case 53: // Escape -> cancel composition & close panel
+                clearChordTracking()
+                resetExpandedCandidateState()
+                session.clear()
+                clearMarkedText(client: client)
+                CandidatePanelController.shared.hide()
+                return true
+
+            case 49, 36, 76: // Space / Return -> commit highlighted Unicode emoji/symbol
+                if !symbols.isEmpty {
+                    let idx = min(max(0, selectedSymbolIndex), symbols.count - 1)
+                    commitUnicodeSymbol(symbols[idx], session: session, client: client)
+                }
+                return true
+
+            case 123: // Left Arrow
+                if selectedSymbolIndex > 0 {
+                    selectedSymbolIndex -= 1
+                    refreshCompositionUI(session: session, client: client)
+                }
+                return true
+
+            case 124: // Right Arrow
+                if selectedSymbolIndex + 1 < symbols.count {
+                    selectedSymbolIndex += 1
+                    refreshCompositionUI(session: session, client: client)
+                }
+                return true
+
+            case 126: // Up Arrow
+                selectedSymbolIndex = max(0, selectedSymbolIndex - cols)
+                refreshCompositionUI(session: session, client: client)
+                return true
+
+            case 125: // Down Arrow
+                if !symbols.isEmpty {
+                    selectedSymbolIndex = min(symbols.count - 1, selectedSymbolIndex + cols)
+                    refreshCompositionUI(session: session, client: client)
+                }
+                return true
+
+            case 48: // Tab -> jump 5 rows
+                if !symbols.isEmpty {
+                    let delta = hasShift ? -pageStep : pageStep
+                    selectedSymbolIndex = min(max(0, selectedSymbolIndex + delta), symbols.count - 1)
+                    refreshCompositionUI(session: session, client: client)
+                }
+                return true
+
+            default:
+                if !hasShift && (rawChars == "-" || rawChars == "[") {
+                    selectedSymbolIndex = max(0, selectedSymbolIndex - pageStep)
+                    refreshCompositionUI(session: session, client: client)
+                    return true
+                }
+                if !hasShift && (rawChars == "=" || rawChars == "]") {
+                    if !symbols.isEmpty {
+                        selectedSymbolIndex = min(symbols.count - 1, selectedSymbolIndex + pageStep)
+                        refreshCompositionUI(session: session, client: client)
+                    }
+                    return true
+                }
+                // Typing Backspace or a-z exits Unicode tab back to normal composition editing
+                resetExpandedCandidateState()
+            }
+        }
+
         switch keyCode {
         case 53: // Escape -> cancel composition
             clearChordTracking()
-            isCandidateGridExpanded = false
+            resetExpandedCandidateState()
             session.clear()
             clearMarkedText(client: client)
             CandidatePanelController.shared.hide()
@@ -1366,14 +1458,14 @@ final class VolleyInputController: IMKInputController {
 
         case 51: // Backspace -> delete last raw key or last chorded syllable
             clearChordTracking()
-            isCandidateGridExpanded = false
+            resetExpandedCandidateState()
             session.deleteBackward()
             refreshCompositionUI(session: session, client: client)
             return true
 
         case 36, 76: // Return / Keypad Enter -> commit raw ASCII letters
             clearChordTracking()
-            isCandidateGridExpanded = false
+            resetExpandedCandidateState()
             let result = session.commitRawBuffer()
             insertCommittedText(result.committedText, client: client)
             CandidatePanelController.shared.hide()
@@ -1381,7 +1473,7 @@ final class VolleyInputController: IMKInputController {
 
         case 49: // Space -> commit highlighted candidate
             clearChordTracking()
-            isCandidateGridExpanded = false
+            resetExpandedCandidateState()
             let result = session.commitHighlightedCandidate()
             applyCommitResult(result, session: session, client: client)
             return true
@@ -1400,10 +1492,10 @@ final class VolleyInputController: IMKInputController {
 
         case 126: // Up Arrow -> move up 1 row in 5×N matrix (or collapse from row 0), else previous page
             clearChordTracking()
+            let cols = max(1, session.pageSize)
             if isCandidateGridExpanded {
-                let cols = CandidateViewModel.gridColumns
                 if session.selectedIndex < cols {
-                    isCandidateGridExpanded = false
+                    resetExpandedCandidateState()
                 } else {
                     session.moveSelection(by: -cols)
                 }
@@ -1413,26 +1505,25 @@ final class VolleyInputController: IMKInputController {
             refreshCompositionUI(session: session, client: client)
             return true
 
-        case 125: // Down Arrow -> expand downward into 5×N matrix, or move down 1 row in matrix
+        case 125: // Down Arrow -> expand downward into 5×N matrix (5 rows × pageSize cols), or move down 1 row
             clearChordTracking()
-            let cols = CandidateViewModel.gridColumns
+            let cols = max(1, session.pageSize)
             if isCandidateGridExpanded {
                 session.moveSelection(by: cols)
-            } else if session.candidates.count > session.pageCandidates.count {
+            } else {
                 isCandidateGridExpanded = true
+                activeExpandedTab = .candidates
                 if session.selectedIndex < cols && session.candidates.count > cols {
                     session.moveSelection(by: cols)
                 }
-            } else {
-                session.nextPage()
             }
             refreshCompositionUI(session: session, client: client)
             return true
 
-        case 48: // Tab -> jump page (5 rows when expanded, else next/previous page)
+        case 48: // Tab -> jump page (5 rows × pageSize when expanded, else next/previous page)
             clearChordTracking()
             if isCandidateGridExpanded {
-                let step = CandidateViewModel.gridColumns * 5
+                let step = max(1, session.pageSize) * CandidateViewModel.expandedVisibleRows
                 session.moveSelection(by: hasShift ? -step : step)
             } else if hasShift {
                 session.previousPage()
@@ -1448,10 +1539,11 @@ final class VolleyInputController: IMKInputController {
 
         // Page navigation keys: - / = or [ / ]
         if !hasShift {
+            let expandedStep = max(1, session.pageSize) * CandidateViewModel.expandedVisibleRows
             if rawChars == "-" || rawChars == "[" {
                 clearChordTracking()
                 if isCandidateGridExpanded {
-                    session.moveSelection(by: -(CandidateViewModel.gridColumns * 5))
+                    session.moveSelection(by: -expandedStep)
                 } else {
                     session.previousPage()
                 }
@@ -1461,7 +1553,7 @@ final class VolleyInputController: IMKInputController {
             if rawChars == "=" || rawChars == "]" {
                 clearChordTracking()
                 if isCandidateGridExpanded {
-                    session.moveSelection(by: CandidateViewModel.gridColumns * 5)
+                    session.moveSelection(by: expandedStep)
                 } else {
                     session.nextPage()
                 }
@@ -1470,16 +1562,16 @@ final class VolleyInputController: IMKInputController {
             }
         }
 
-        // Number keys: 1..5 select within active row in expanded 5×N matrix; 1..pageSize select in 1-row bar
+        // Number keys: 1..pageSize select in 1-row bar (and optionally within active row if pressed while expanded)
         if !hasShift, chars.count == 1, let ch = chars.first, ch >= "1" && ch <= "9" {
             clearChordTracking()
             let digitIdx = Int(ch.asciiValue! - Character("1").asciiValue!)
+            let cols = max(1, session.pageSize)
             if isCandidateGridExpanded {
-                let cols = CandidateViewModel.gridColumns
                 if digitIdx < cols {
                     let rowStart = (session.selectedIndex / cols) * cols
                     if let result = session.commitCandidate(atIndex: rowStart + digitIdx) {
-                        isCandidateGridExpanded = false
+                        resetExpandedCandidateState()
                         applyCommitResult(result, session: session, client: client)
                         return true
                     }
@@ -1542,7 +1634,7 @@ final class VolleyInputController: IMKInputController {
 
         // Lowercase a-z extends composing buffer (with synchronous chord upgrade in Shuangpin mode!)
         if let ch = singleLowerChar, ch >= "a" && ch <= "z" {
-            isCandidateGridExpanded = false
+            resetExpandedCandidateState()
             if session.inputMode == .shuangpin && settings.enableChordInput {
                 if !session.isAtSyllableBoundary, let first = lastChordCandidateKey {
                     let dtMs = (event.timestamp - lastChordCandidateTimestamp) * 1000.0
@@ -1626,7 +1718,7 @@ final class VolleyInputController: IMKInputController {
     private func refreshCompositionUI(session: InputSession, client: IMKTextInput) {
         dismissAICompletion()
         guard session.isComposing else {
-            isCandidateGridExpanded = false
+            resetExpandedCandidateState()
             clearMarkedText(client: client)
             CandidatePanelController.shared.hide()
             return
@@ -1635,17 +1727,24 @@ final class VolleyInputController: IMKInputController {
         let preedit = session.preeditText
         setMarkedText(preedit, client: client)
 
-        if session.candidates.count <= session.pageCandidates.count {
-            isCandidateGridExpanded = false
+        let activeSymbols: [String]
+        if isCandidateGridExpanded, case .unicode(let category) = activeExpandedTab {
+            activeSymbols = UnicodeSymbolCatalog.items(for: category)
+        } else {
+            activeSymbols = []
         }
 
         let cursorRect = currentCursorRect(for: client)
         CandidatePanelController.shared.update(
             allCandidates: session.candidates,
             pageCandidates: session.pageCandidates,
+            pageSize: session.pageSize,
             selectedIndex: session.selectedIndex,
             highlightedIndexInPage: session.highlightedIndexInPage,
             isExpanded: isCandidateGridExpanded,
+            activeTab: activeExpandedTab,
+            unicodeSymbols: activeSymbols,
+            selectedSymbolIndex: selectedSymbolIndex,
             cursorRect: cursorRect,
             onSelectIndexInPage: { [weak self] pageIdx in
                 guard let self,
@@ -1655,7 +1754,7 @@ final class VolleyInputController: IMKInputController {
                     return
                 }
                 self.clearChordTracking()
-                self.isCandidateGridExpanded = false
+                self.resetExpandedCandidateState()
                 self.applyCommitResult(result, session: session, client: activeClient)
             },
             onSelectAbsoluteIndex: { [weak self] absIdx in
@@ -1666,8 +1765,27 @@ final class VolleyInputController: IMKInputController {
                     return
                 }
                 self.clearChordTracking()
-                self.isCandidateGridExpanded = false
+                self.resetExpandedCandidateState()
                 self.applyCommitResult(result, session: session, client: activeClient)
+            },
+            onSelectTab: { [weak self] newTab in
+                guard let self,
+                      let session = self.session,
+                      let activeClient = self.client() as? IMKTextInput else {
+                    return
+                }
+                self.isCandidateGridExpanded = true
+                self.activeExpandedTab = newTab
+                self.selectedSymbolIndex = 0
+                self.refreshCompositionUI(session: session, client: activeClient)
+            },
+            onSelectUnicodeSymbol: { [weak self] symbol in
+                guard let self,
+                      let session = self.session,
+                      let activeClient = self.client() as? IMKTextInput else {
+                    return
+                }
+                self.commitUnicodeSymbol(symbol, session: session, client: activeClient)
             },
             onToggleExpanded: { [weak self] in
                 guard let self,
@@ -1675,7 +1793,13 @@ final class VolleyInputController: IMKInputController {
                       let activeClient = self.client() as? IMKTextInput else {
                     return
                 }
-                self.isCandidateGridExpanded.toggle()
+                if self.isCandidateGridExpanded {
+                    self.resetExpandedCandidateState()
+                } else {
+                    self.isCandidateGridExpanded = true
+                    self.activeExpandedTab = .candidates
+                    self.selectedSymbolIndex = 0
+                }
                 self.refreshCompositionUI(session: session, client: activeClient)
             }
         )
