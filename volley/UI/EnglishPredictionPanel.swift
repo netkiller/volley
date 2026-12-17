@@ -29,6 +29,7 @@ final class EnglishPredictionViewModel: ObservableObject {
     @Published var isExpanded: Bool = false
     @Published var activeTab: EnglishPredictionPanelTab = .predictions
     @Published var showTabAcceptBadge: Bool = true
+    @Published var maxPanelWidth: CGFloat = 1360
     @Published var scrollRequestSerial: UInt64 = 0
 
     var onSelectPredictionIndex: ((Int) -> Void)?
@@ -53,11 +54,36 @@ private struct EnglishPredictionBarView: View {
         .fixedSize()
     }
 
+    private func attributedPrediction(
+        prefix: String,
+        suffix: String,
+        isHighlighted: Bool,
+        fontSize: CGFloat
+    ) -> AttributedString {
+        var result = AttributedString(prefix)
+        result.font = .system(size: fontSize, weight: .semibold)
+        result.foregroundColor = isHighlighted ? .white : .primary
+
+        var suffixAttr = AttributedString(suffix)
+        suffixAttr.font = .system(size: fontSize, weight: .regular)
+        suffixAttr.foregroundColor = isHighlighted ? Color.white.opacity(0.92) : .secondary
+
+        result.append(suffixAttr)
+        return result
+    }
+
     // MARK: - Collapsed: Single-Row English Prediction Bar + Expand Button
 
     private var compactSingleRowView: some View {
         let maxCols = max(1, model.columnsPerRow)
         let visiblePredictions = Array(model.predictions.prefix(maxCols))
+        let count = max(1, visiblePredictions.count)
+        let perItemOverhead: CGFloat = 34 // index digit + horizontal padding + spacing
+        let tabBadgeOverhead: CGFloat = model.showTabAcceptBadge ? 34 : 0
+        let fixedChrome: CGFloat = 54 + tabBadgeOverhead
+        let availableTextBudget = max(240, model.maxPanelWidth - fixedChrome - CGFloat(count) * perItemOverhead)
+        let maxWordWidth = max(56, min(160, floor(availableTextBudget / CGFloat(count))))
+
         return HStack(spacing: 4) {
             ForEach(Array(visiblePredictions.enumerated()), id: \.offset) { idx, pred in
                 let isHighlighted = (idx == model.highlightedIndex)
@@ -68,20 +94,27 @@ private struct EnglishPredictionBarView: View {
                         Text("\(idx + 1)")
                             .font(.system(size: 11, weight: .medium).monospacedDigit())
                             .foregroundStyle(isHighlighted ? Color.white.opacity(0.85) : .secondary)
+                            .lineLimit(1)
+                            .fixedSize()
 
-                        HStack(spacing: 0) {
-                            Text(model.typedPrefix)
-                                .font(.system(size: 13.5, weight: .semibold))
-                                .foregroundStyle(isHighlighted ? Color.white : .primary)
-                            Text(pred.completionSuffix)
-                                .font(.system(size: 13.5, weight: .regular))
-                                .foregroundStyle(isHighlighted ? Color.white.opacity(0.92) : .secondary)
-                        }
+                        Text(
+                            attributedPrediction(
+                                prefix: model.typedPrefix,
+                                suffix: pred.completionSuffix,
+                                isHighlighted: isHighlighted,
+                                fontSize: 13.5
+                            )
+                        )
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: maxWordWidth, alignment: .leading)
 
                         if isHighlighted && model.showTabAcceptBadge {
                             Text("Tab")
                                 .font(.system(size: 9.5, weight: .semibold, design: .rounded))
                                 .foregroundStyle(Color.white.opacity(0.9))
+                                .lineLimit(1)
+                                .fixedSize()
                                 .padding(.horizontal, 4)
                                 .padding(.vertical, 1.5)
                                 .background(
@@ -90,8 +123,8 @@ private struct EnglishPredictionBarView: View {
                                 )
                         }
                     }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
+                    .frame(height: 24)
+                    .padding(.horizontal, 7)
                     .background(
                         RoundedRectangle(cornerRadius: 6, style: .continuous)
                             .fill(isHighlighted ? Color.accentColor : Color.clear)
@@ -99,6 +132,7 @@ private struct EnglishPredictionBarView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .help(pred.word)
             }
 
             Rectangle()
@@ -146,7 +180,7 @@ private struct EnglishPredictionBarView: View {
         let rowCount = max(1, (totalCount + columns - 1) / columns)
         let activeRow = min(max(0, model.highlightedIndex / columns), max(0, rowCount - 1))
 
-        let cellWidth: CGFloat = {
+        let preferredCellWidth: CGFloat = {
             switch columns {
             case ...5: return 148
             case 6: return 134
@@ -156,6 +190,10 @@ private struct EnglishPredictionBarView: View {
             }
         }()
         let cellHorizontalPad: CGFloat = columns >= 8 ? 4 : 5
+        let railAndChromeWidth: CGFloat = 128
+        let maxGridBudget = max(320, model.maxPanelWidth - railAndChromeWidth)
+        let maxCellOuter = floor((maxGridBudget - CGFloat(columns - 1) * colSpacing) / CGFloat(columns))
+        let cellWidth = max(64, min(preferredCellWidth, maxCellOuter - cellHorizontalPad * 2))
         let cellOuterWidth = cellWidth + cellHorizontalPad * 2
         let gridWidth = cellOuterWidth * CGFloat(columns) + CGFloat(columns - 1) * colSpacing
 
@@ -215,14 +253,14 @@ private struct EnglishPredictionBarView: View {
                                                         .font(.system(size: 10.5, weight: .medium).monospacedDigit())
                                                         .foregroundStyle(isSelected ? Color.white.opacity(0.85) : .secondary)
                                                         .frame(width: 11, alignment: .trailing)
-                                                    HStack(spacing: 0) {
-                                                        Text(model.typedPrefix)
-                                                            .font(.system(size: 13, weight: .semibold))
-                                                            .foregroundStyle(isSelected ? Color.white : .primary)
-                                                        Text(pred.completionSuffix)
-                                                            .font(.system(size: 13, weight: .regular))
-                                                            .foregroundStyle(isSelected ? Color.white.opacity(0.92) : .secondary)
-                                                    }
+                                                    Text(
+                                                        attributedPrediction(
+                                                            prefix: model.typedPrefix,
+                                                            suffix: pred.completionSuffix,
+                                                            isHighlighted: isSelected,
+                                                            fontSize: 13
+                                                        )
+                                                    )
                                                     .lineLimit(1)
                                                     .truncationMode(.tail)
                                                     Spacer(minLength: 0)
@@ -459,6 +497,9 @@ final class EnglishPredictionPanelController {
         }
 
         let cols = max(1, pageSize)
+        let screenWidth = targetVisibleFrame(near: cursorRect).width
+        let maxWidth = max(480, screenWidth - 16)
+
         viewModel.typedPrefix = typedPrefix
         viewModel.predictions = predictions
         viewModel.packTerms = packTerms
@@ -467,6 +508,7 @@ final class EnglishPredictionPanelController {
         viewModel.isExpanded = isExpanded
         viewModel.activeTab = isExpanded ? activeTab : .predictions
         viewModel.showTabAcceptBadge = showTabAcceptBadge
+        viewModel.maxPanelWidth = maxWidth
         viewModel.highlightedIndex = min(max(highlightedIndex, 0), max(0, activeCount - 1))
         viewModel.scrollRequestSerial &+= 1
         viewModel.onSelectPredictionIndex = onSelectPredictionIndex
@@ -478,8 +520,6 @@ final class EnglishPredictionPanelController {
 
         hostingView.layoutSubtreeIfNeeded()
         let contentSize = hostingView.fittingSize
-        let screenWidth = targetVisibleFrame(near: cursorRect).width
-        let maxWidth = max(480, screenWidth - 16)
         let panelSize = NSSize(
             width: min(max(contentSize.width, 90), maxWidth),
             height: max(contentSize.height, 30)
