@@ -26,6 +26,13 @@ struct EnglishLexiconSearchResult: Equatable {
     let packName: String
 }
 
+struct EnglishLexiconTabInfo: Identifiable, Equatable {
+    let id: String
+    let shortTitle: String
+    let fullName: String
+    let icon: String
+}
+
 /// Parser for custom English / code / command wordlists (`.txt`, `.tsv`, `.csv`).
 /// Supports one term per line (including multi-word SQL/CLI phrases like `SELECT * FROM`,
 /// `grep -rn`, `std::vector`, `println!`), `#` comments, and optional tab/comma weight column.
@@ -148,6 +155,71 @@ final class EnglishLexiconManager: ObservableObject {
         }
         persistEnabledIDs()
         rebuildPredictorDomainTerms()
+    }
+
+    /// Compact category tabs for the expanded English prediction panel (SQL, Linux, DevOps, Java, Python, ... + custom packs).
+    func panelTabs() -> [EnglishLexiconTabInfo] {
+        let shortNames: [String: String] = [
+            "en_sql": "SQL",
+            "en_linux": "Linux",
+            "en_devops": "DevOps",
+            "en_java": "Java",
+            "en_python": "Python",
+            "en_rust": "Rust",
+            "en_go": "Go",
+            "en_swift": "Swift",
+            "en_js_ts": "JS/TS",
+            "en_cpp": "C/C++"
+        ]
+        var tabs: [EnglishLexiconTabInfo] = builtInPacks.map { pack in
+            EnglishLexiconTabInfo(
+                id: pack.id,
+                shortTitle: shortNames[pack.id] ?? pack.name,
+                fullName: pack.name,
+                icon: pack.icon
+            )
+        }
+        for pack in customPacks {
+            tabs.append(
+                EnglishLexiconTabInfo(
+                    id: pack.id,
+                    shortTitle: String(pack.name.prefix(8)),
+                    fullName: pack.name,
+                    icon: pack.icon
+                )
+            )
+        }
+        return tabs
+    }
+
+    /// Returns terms in the given pack, prioritizing prefix and substring matches for `typedPrefix`.
+    func terms(forPackID packID: String, matchingPrefix typedPrefix: String = "") -> [String] {
+        guard let allTerms = entriesByPackID[packID], !allTerms.isEmpty else {
+            return []
+        }
+        let query = typedPrefix.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !query.isEmpty else {
+            return allTerms
+        }
+
+        var prefixMatches: [String] = []
+        var containsMatches: [String] = []
+        var others: [String] = []
+        prefixMatches.reserveCapacity(16)
+        containsMatches.reserveCapacity(16)
+        others.reserveCapacity(allTerms.count)
+
+        for term in allTerms {
+            let lower = term.lowercased()
+            if lower.hasPrefix(query) {
+                prefixMatches.append(term)
+            } else if lower.contains(query) {
+                containsMatches.append(term)
+            } else {
+                others.append(term)
+            }
+        }
+        return prefixMatches + containsMatches + others
     }
 
     func searchTerms(query: String, limit: Int = 20) -> [EnglishLexiconSearchResult] {

@@ -1148,4 +1148,42 @@ struct volleyTests {
         #expect(letters.contains("ā"))
         #expect(letters.contains("α"))
     }
+
+    @Test func testEnglishPanelTabsAndPrefixFiltering() throws {
+        let suiteName = "volley.en.panel.tabs.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let manager = EnglishLexiconManager(defaults: defaults)
+        let tabs = manager.panelTabs()
+        let shortTitles = tabs.map(\.shortTitle)
+        #expect(shortTitles.contains("SQL"))
+        #expect(shortTitles.contains("Linux"))
+        #expect(shortTitles.contains("Java"))
+        #expect(shortTitles.contains("Python"))
+        #expect(shortTitles.contains("Rust"))
+
+        let sqlSel = manager.terms(forPackID: "en_sql", matchingPrefix: "sel")
+        #expect(!sqlSel.isEmpty)
+        #expect(sqlSel[0].lowercased().hasPrefix("sel"))
+        #expect(sqlSel.contains("ORDER BY"))
+    }
+
+    @Test func testTerminalAppDetector() {
+        #expect(TerminalAppDetector.isTerminalBundleIdentifier("com.apple.Terminal"))
+        #expect(TerminalAppDetector.isTerminalBundleIdentifier("com.googlecode.iterm2"))
+        #expect(TerminalAppDetector.isTerminalBundleIdentifier("dev.warp.Warp-Stable"))
+        #expect(TerminalAppDetector.isTerminalBundleIdentifier("com.mitchellh.ghostty"))
+        #expect(TerminalAppDetector.isTerminalBundleIdentifier("org.alacritty"))
+        #expect(TerminalAppDetector.isTerminalBundleIdentifier("net.kovidgoyal.kitty"))
+        #expect(TerminalAppDetector.isTerminalBundleIdentifier("com.github.wez.wezterm"))
+        #expect(TerminalAppDetector.isTerminalBundleIdentifier("com.termius-dmg.mac"))
+        #expect(TerminalAppDetector.isTerminalBundleIdentifier("com.vandyke.SecureCRT"))
+
+        #expect(!TerminalAppDetector.isTerminalBundleIdentifier("com.apple.Safari"))
+        #expect(!TerminalAppDetector.isTerminalBundleIdentifier("com.apple.Notes"))
+        #expect(!TerminalAppDetector.isTerminalBundleIdentifier("com.tencent.xinWeChat"))
+        #expect(!TerminalAppDetector.isTerminalBundleIdentifier(nil))
+        #expect(!TerminalAppDetector.isTerminalBundleIdentifier(""))
+    }
 }

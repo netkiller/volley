@@ -64,11 +64,14 @@ final class VolleyInputController: IMKInputController {
     private var completionTask: Task<Void, Never>? = nil
     private var completionRequestSerial: UInt64 = 0
 
-    // English mode word prediction state (uses IMK markedText while prediction is active so Tab/Esc/Return work in 100% of apps)
+    // English mode word prediction state (direct commit; supports 5 × 4 expanded grid with SQL/Java/Python/... packs)
     private var englishWordBuffer: String = ""
     private var englishWordIsMarked: Bool = false
     private var activeEnglishPredictions: [EnglishPrediction] = []
+    private var activeEnglishPackTerms: [String] = []
     private var highlightedEnglishIndex: Int = 0
+    private var isEnglishGridExpanded: Bool = false
+    private var activeEnglishTab: EnglishPredictionPanelTab = .predictions
 
     // Tracks last physical keyboard & role for multi-keyboard switching feedback
     private var lastActiveKeyboardDeviceID: String? = nil
@@ -316,7 +319,10 @@ final class VolleyInputController: IMKInputController {
             englishWordIsMarked = false
         }
         activeEnglishPredictions.removeAll(keepingCapacity: true)
+        activeEnglishPackTerms.removeAll(keepingCapacity: true)
         highlightedEnglishIndex = 0
+        isEnglishGridExpanded = false
+        activeEnglishTab = .predictions
         EnglishPredictionPanelController.shared.hide()
     }
 
@@ -379,7 +385,71 @@ final class VolleyInputController: IMKInputController {
         }
     }
 
-    /// Maps macOS ANSI top-row digit keys 1–5 to 0-based English prediction indices.
+    private func acceptEnglishPackTerm(_ term: String, client: IMKTextInput) {
+        let typedPrefix = englishWordBuffer
+        let wasMarked = englishWordIsMarked
+        dismissEnglishPredictions(clearBuffer: true)
+
+        if wasMarked || typedPrefix.isEmpty {
+            insertCommittedText(term, client: client)
+        } else if term.hasPrefix(typedPrefix) {
+            let suffix = String(term.dropFirst(typedPrefix.count))
+            if !suffix.isEmpty {
+                insertCommittedText(suffix, client: client)
+            }
+        } else {
+            let prefixUTF16Len = (typedPrefix as NSString).length
+            let selected = client.selectedRange()
+            if selected.location != NSNotFound,
+               selected.length == 0,
+               selected.location >= prefixUTF16Len {
+                let replaceRange = NSRange(location: selected.location - prefixUTF16Len, length: prefixUTF16Len)
+                if let before = client.attributedSubstring(from: replaceRange)?.string,
+                   before == typedPrefix {
+                    client.insertText(term, replacementRange: replaceRange)
+                } else if term.lowercased().hasPrefix(typedPrefix.lowercased()) {
+                    insertCommittedText(String(term.dropFirst(typedPrefix.count)), client: client)
+                } else {
+                    insertCommittedText(term, client: client)
+                }
+            } else if term.lowercased().hasPrefix(typedPrefix.lowercased()) {
+                insertCommittedText(String(term.dropFirst(typedPrefix.count)), client: client)
+            } else {
+                insertCommittedText(term, client: client)
+            }
+        }
+
+        let settings = VolleySettings.shared
+        if settings.enableUserLearning && !IsSecureEventInputEnabled() {
+            VolleyEngineProvider.shared.englishPredictor?.recordWordCommit(
+                term,
+                isAcceptedPrediction: true,
+                allowNewWord: settings.enableAutoLearnPhrase
+            )
+        }
+    }
+
+    private func acceptActiveEnglishItem(at index: Int, client: IMKTextInput) {
+        if isEnglishGridExpanded, case .pack = activeEnglishTab {
+            guard index >= 0 && index < activeEnglishPackTerms.count else { return }
+            acceptEnglishPackTerm(activeEnglishPackTerms[index], client: client)
+        } else {
+            acceptEnglishPrediction(at: index, client: client)
+        }
+    }
+
+    private func activeEnglishItemCount() -> Int {
+        let cols = max(1, VolleySettings.shared.pageSize)
+        if isEnglishGridExpanded {
+            if case .pack = activeEnglishTab {
+                return activeEnglishPackTerms.count
+            }
+            return activeEnglishPredictions.count
+        }
+        return min(activeEnglishPredictions.count, cols)
+    }
+
+    /// Maps macOS ANSI top-row digit keys 1–9 to 0-based English prediction column indices.
     private static func englishPredictionDigitIndex(forKeyCode keyCode: UInt16) -> Int? {
         switch keyCode {
         case 18: return 0 // 1
@@ -387,28 +457,53 @@ final class VolleyInputController: IMKInputController {
         case 20: return 2 // 3
         case 21: return 3 // 4
         case 23: return 4 // 5
+        case 22: return 5 // 6
+        case 26: return 6 // 7
+        case 28: return 7 // 8
+        case 25: return 8 // 9
         default: return nil
         }
     }
 
-    private func acceptEnglishPredictionFromTap(at index: Int) {
-        guard index >= 0 && index < activeEnglishPredictions.count else { return }
-        let pred = activeEnglishPredictions[index]
-        dismissEnglishPredictions(clearBuffer: true)
-        DispatchQueue.main.async { [weak self] in
-            guard let self, let activeClient = self.client() else { return }
-            if !pred.completionSuffix.isEmpty {
-                self.insertCommittedText(pred.completionSuffix, client: activeClient)
+    private func acceptActiveEnglishItemFromTap(at index: Int) {
+        if isEnglishGridExpanded, case .pack = activeEnglishTab {
+            guard index >= 0 && index < activeEnglishPackTerms.count else { return }
+            let term = activeEnglishPackTerms[index]
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let activeClient = self.client() else { return }
+                self.acceptEnglishPackTerm(term, client: activeClient)
             }
-            let settings = VolleySettings.shared
-            if settings.enableUserLearning && !IsSecureEventInputEnabled() {
-                VolleyEngineProvider.shared.englishPredictor?.recordWordCommit(
-                    pred.word,
-                    isAcceptedPrediction: true,
-                    allowNewWord: settings.enableAutoLearnPhrase
-                )
+        } else {
+            guard index >= 0 && index < activeEnglishPredictions.count else { return }
+            let pred = activeEnglishPredictions[index]
+            dismissEnglishPredictions(clearBuffer: true)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let activeClient = self.client() else { return }
+                if !pred.completionSuffix.isEmpty {
+                    self.insertCommittedText(pred.completionSuffix, client: activeClient)
+                }
+                let settings = VolleySettings.shared
+                if settings.enableUserLearning && !IsSecureEventInputEnabled() {
+                    VolleyEngineProvider.shared.englishPredictor?.recordWordCommit(
+                        pred.word,
+                        isAcceptedPrediction: true,
+                        allowNewWord: settings.enableAutoLearnPhrase
+                    )
+                }
             }
         }
+    }
+
+    private func refreshEnglishPredictionsForExpandedMode() {
+        let settings = VolleySettings.shared
+        guard let predictor = VolleyEngineProvider.shared.englishPredictor,
+              englishWordBuffer.count >= 2 else { return }
+        let limit = isEnglishGridExpanded ? 90 : max(1, settings.pageSize)
+        activeEnglishPredictions = predictor.predictions(
+            forPrefix: englishWordBuffer,
+            limit: limit,
+            useUserMemory: settings.enableUserLearning
+        )
     }
 
     /// Global CGEventTap handler for:
@@ -419,10 +514,17 @@ final class VolleyInputController: IMKInputController {
         let hasCmdCtrlOpt = !modifiers.intersection([.command, .control, .option]).isEmpty
         let hasShift = modifiers.contains(.shift)
 
+        let isTerminalFrontmost = TerminalAppDetector.shared.isFrontmostAppTerminal()
+
         // 1. Active AI continuation capsule interception
         if let suggestion = activeCompletionText, !suggestion.isEmpty {
             let acceptKeyCode = VolleySettings.shared.llmAcceptKey.keyCode
             if !hasCmdCtrlOpt && !hasShift && keyCode == acceptKeyCode {
+                // Never hijack Tab inside terminal apps (preserve shell / SSH completion)
+                if keyCode == 48 && isTerminalFrontmost {
+                    dismissAICompletion()
+                    return false
+                }
                 dismissAICompletion()
                 DispatchQueue.main.async { [weak self] in
                     guard let self, let activeClient = self.client() else { return }
@@ -448,8 +550,9 @@ final class VolleyInputController: IMKInputController {
             }
         }
 
-        // 2. Direct (non-marked) English word prediction
-        guard !englishWordBuffer.isEmpty || !activeEnglishPredictions.isEmpty else {
+        // 2. Direct (non-marked) English word prediction & expanded SQL/Java/Python/... panel
+        let panelVisible = EnglishPredictionPanelController.shared.isVisible
+        guard !englishWordBuffer.isEmpty || !activeEnglishPredictions.isEmpty || panelVisible else {
             return false
         }
 
@@ -458,36 +561,66 @@ final class VolleyInputController: IMKInputController {
             return false
         }
 
-        // Top-row number keys 1–5 (without Shift/Cmd/Ctrl/Opt) select the corresponding English prediction directly
+        let itemCount = activeEnglishItemCount()
+        let cols = max(1, VolleySettings.shared.pageSize)
+        let pageStep = cols * EnglishPredictionViewModel.expandedVisibleRows
+
+        // Top-row number keys: 1..pageSize in active row when expanded; 1..pageSize in single-row bar when collapsed
         if !hasShift,
-           !activeEnglishPredictions.isEmpty,
-           let digitIdx = Self.englishPredictionDigitIndex(forKeyCode: keyCode),
-           digitIdx < activeEnglishPredictions.count {
-            acceptEnglishPredictionFromTap(at: digitIdx)
-            return true
+           itemCount > 0,
+           let digitIdx = Self.englishPredictionDigitIndex(forKeyCode: keyCode) {
+            if isEnglishGridExpanded {
+                if digitIdx < cols {
+                    let rowStart = (highlightedEnglishIndex / cols) * cols
+                    let target = rowStart + digitIdx
+                    if target < itemCount {
+                        acceptActiveEnglishItemFromTap(at: target)
+                        return true
+                    }
+                }
+            } else if digitIdx < itemCount {
+                acceptActiveEnglishItemFromTap(at: digitIdx)
+                return true
+            }
         }
 
         switch keyCode {
-        case 48: // Tab -> append completion suffix without jumping focus in browsers/IDEs/Terminal
-            if !hasShift && !activeEnglishPredictions.isEmpty {
-                let idx = min(max(highlightedEnglishIndex, 0), activeEnglishPredictions.count - 1)
-                acceptEnglishPredictionFromTap(at: idx)
+        case 48: // Tab -> pass through in terminal apps for Shell/Linux completion; commit elsewhere
+            if isTerminalFrontmost {
+                dismissEnglishPredictions(clearBuffer: true)
+                return false
+            }
+            if !hasShift && itemCount > 0 {
+                let idx = min(max(highlightedEnglishIndex, 0), itemCount - 1)
+                acceptActiveEnglishItemFromTap(at: idx)
                 return true
             }
             dismissEnglishPredictions(clearBuffer: true)
             return false
 
         case 53: // Esc -> close prediction bar while keeping already-committed letters untouched
-            if !activeEnglishPredictions.isEmpty {
+            if itemCount > 0 || panelVisible {
                 dismissEnglishPredictions(clearBuffer: true)
                 return true
             }
             dismissEnglishPredictions(clearBuffer: true)
             return false
 
-        case 125: // Down Arrow -> highlight next prediction
-            if !hasShift && !activeEnglishPredictions.isEmpty {
-                highlightedEnglishIndex = (highlightedEnglishIndex + 1) % activeEnglishPredictions.count
+        case 125: // Down Arrow -> expand into 5×4 matrix, or move down 1 row in matrix
+            if !hasShift && (itemCount > 0 || panelVisible) {
+                if isEnglishGridExpanded {
+                    if itemCount > 0 {
+                        highlightedEnglishIndex = min(itemCount - 1, highlightedEnglishIndex + cols)
+                    }
+                } else {
+                    isEnglishGridExpanded = true
+                    activeEnglishTab = .predictions
+                    refreshEnglishPredictionsForExpandedMode()
+                    let expandedCount = activeEnglishItemCount()
+                    if highlightedEnglishIndex < cols && expandedCount > cols {
+                        highlightedEnglishIndex = min(expandedCount - 1, highlightedEnglishIndex + cols)
+                    }
+                }
                 DispatchQueue.main.async { [weak self] in
                     guard let self, let activeClient = self.client() else { return }
                     self.showEnglishPredictionPanel(client: activeClient)
@@ -497,15 +630,81 @@ final class VolleyInputController: IMKInputController {
             dismissEnglishPredictions(clearBuffer: true)
             return false
 
-        case 126: // Up Arrow -> highlight previous prediction
-            if !hasShift && !activeEnglishPredictions.isEmpty {
-                highlightedEnglishIndex = (highlightedEnglishIndex - 1 + activeEnglishPredictions.count) % activeEnglishPredictions.count
+        case 126: // Up Arrow -> move up 1 row in expanded matrix (collapse from row 0), else cycle single row
+            if !hasShift && (itemCount > 0 || panelVisible) {
+                if isEnglishGridExpanded {
+                    if highlightedEnglishIndex < cols {
+                        isEnglishGridExpanded = false
+                        activeEnglishTab = .predictions
+                        highlightedEnglishIndex = min(highlightedEnglishIndex, max(0, min(activeEnglishPredictions.count, cols) - 1))
+                    } else {
+                        highlightedEnglishIndex = max(0, highlightedEnglishIndex - cols)
+                    }
+                } else if itemCount > 0 {
+                    highlightedEnglishIndex = (highlightedEnglishIndex - 1 + itemCount) % itemCount
+                }
                 DispatchQueue.main.async { [weak self] in
                     guard let self, let activeClient = self.client() else { return }
                     self.showEnglishPredictionPanel(client: activeClient)
                 }
                 return true
             }
+            dismissEnglishPredictions(clearBuffer: true)
+            return false
+
+        case 123: // Left Arrow -> move left in expanded matrix, else hide bar & pass through
+            if !hasShift && isEnglishGridExpanded && itemCount > 0 {
+                highlightedEnglishIndex = max(0, highlightedEnglishIndex - 1)
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, let activeClient = self.client() else { return }
+                    self.showEnglishPredictionPanel(client: activeClient)
+                }
+                return true
+            }
+            dismissEnglishPredictions(clearBuffer: true)
+            return false
+
+        case 124: // Right Arrow -> move right in expanded matrix, else hide bar & pass through
+            if !hasShift && isEnglishGridExpanded && itemCount > 0 {
+                highlightedEnglishIndex = min(itemCount - 1, highlightedEnglishIndex + 1)
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, let activeClient = self.client() else { return }
+                    self.showEnglishPredictionPanel(client: activeClient)
+                }
+                return true
+            }
+            dismissEnglishPredictions(clearBuffer: true)
+            return false
+
+        case 27, 33: // `-` or `[` -> page up 5 rows when expanded
+            if !hasShift && isEnglishGridExpanded && itemCount > 0 {
+                highlightedEnglishIndex = max(0, highlightedEnglishIndex - pageStep)
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, let activeClient = self.client() else { return }
+                    self.showEnglishPredictionPanel(client: activeClient)
+                }
+                return true
+            }
+            return false
+
+        case 24, 30: // `=` or `]` -> page down 5 rows when expanded
+            if !hasShift && isEnglishGridExpanded && itemCount > 0 {
+                highlightedEnglishIndex = min(itemCount - 1, highlightedEnglishIndex + pageStep)
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, let activeClient = self.client() else { return }
+                    self.showEnglishPredictionPanel(client: activeClient)
+                }
+                return true
+            }
+            return false
+
+        case 36, 76: // Return / Keypad Enter -> commit highlighted item when expanded, else pass through
+            if isEnglishGridExpanded && itemCount > 0 {
+                let idx = min(max(highlightedEnglishIndex, 0), itemCount - 1)
+                acceptActiveEnglishItemFromTap(at: idx)
+                return true
+            }
+            recordCompletedEnglishWordIfEligible()
             dismissEnglishPredictions(clearBuffer: true)
             return false
 
@@ -513,7 +712,7 @@ final class VolleyInputController: IMKInputController {
             if !englishWordBuffer.isEmpty {
                 englishWordBuffer.removeLast()
             }
-            if englishWordBuffer.count >= 2 {
+            if englishWordBuffer.count >= 2 || (isEnglishGridExpanded && activeEnglishTab != .predictions) {
                 let expectedBuffer = englishWordBuffer
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.015) { [weak self] in
                     guard let self,
@@ -526,12 +725,12 @@ final class VolleyInputController: IMKInputController {
             }
             return false
 
-        case 49, 36, 76: // Space / Return / Keypad Enter -> learn completed word, hide bar, pass through
+        case 49: // Space -> learn completed word, hide bar, pass through
             recordCompletedEnglishWordIfEligible()
             dismissEnglishPredictions(clearBuffer: true)
             return false
 
-        case 123, 124, 115, 119, 116, 121, 117: // Cursor movement / Forward Delete -> hide bar, pass through
+        case 115, 119, 116, 121, 117: // Home/End/PageUp/PageDown/Forward Delete -> hide bar, pass through
             dismissEnglishPredictions(clearBuffer: true)
             return false
 
@@ -541,19 +740,75 @@ final class VolleyInputController: IMKInputController {
     }
 
     private func showEnglishPredictionPanel(client: IMKTextInput) {
-        guard !activeEnglishPredictions.isEmpty else {
+        let packTabs = EnglishLexiconManager.shared.panelTabs()
+        if isEnglishGridExpanded, case .pack(let packID) = activeEnglishTab {
+            activeEnglishPackTerms = EnglishLexiconManager.shared.terms(
+                forPackID: packID,
+                matchingPrefix: englishWordBuffer
+            )
+        } else {
+            activeEnglishPackTerms = []
+        }
+
+        let itemCount = activeEnglishItemCount()
+        guard itemCount > 0 || (isEnglishGridExpanded && !packTabs.isEmpty) else {
             EnglishPredictionPanelController.shared.hide()
             return
         }
+
+        let cols = max(1, VolleySettings.shared.pageSize)
+        let isTerminal = TerminalAppDetector.shared.isFrontmostAppTerminal(clientBundleID: client.bundleIdentifier())
         let cursorRect = currentCursorRect(for: client)
         EnglishPredictionPanelController.shared.update(
             typedPrefix: englishWordBuffer,
             predictions: activeEnglishPredictions,
+            packTerms: activeEnglishPackTerms,
+            packTabs: packTabs,
+            pageSize: cols,
             highlightedIndex: highlightedEnglishIndex,
+            isExpanded: isEnglishGridExpanded,
+            activeTab: activeEnglishTab,
+            showTabAcceptBadge: !isTerminal,
             cursorRect: cursorRect,
-            onSelectIndex: { [weak self] idx in
+            onSelectPredictionIndex: { [weak self] idx in
                 guard let self, let activeClient = self.client() else { return }
                 self.acceptEnglishPrediction(at: idx, client: activeClient)
+            },
+            onSelectPackTerm: { [weak self] term in
+                guard let self, let activeClient = self.client() else { return }
+                self.acceptEnglishPackTerm(term, client: activeClient)
+            },
+            onHoverIndex: { [weak self] idx in
+                guard let self else { return }
+                let count = self.activeEnglishItemCount()
+                guard count > 0 else { return }
+                let clamped = min(max(0, idx), count - 1)
+                self.highlightedEnglishIndex = clamped
+                EnglishPredictionPanelController.shared.updateHoveredSelection(index: clamped)
+            },
+            onSelectTab: { [weak self] newTab in
+                guard let self, let activeClient = self.client() else { return }
+                self.isEnglishGridExpanded = true
+                self.activeEnglishTab = newTab
+                self.highlightedEnglishIndex = 0
+                if case .predictions = newTab {
+                    self.refreshEnglishPredictionsForExpandedMode()
+                }
+                self.showEnglishPredictionPanel(client: activeClient)
+            },
+            onToggleExpanded: { [weak self] in
+                guard let self, let activeClient = self.client() else { return }
+                let pageCols = max(1, VolleySettings.shared.pageSize)
+                if self.isEnglishGridExpanded {
+                    self.isEnglishGridExpanded = false
+                    self.activeEnglishTab = .predictions
+                    self.highlightedEnglishIndex = min(self.highlightedEnglishIndex, max(0, min(self.activeEnglishPredictions.count, pageCols) - 1))
+                } else {
+                    self.isEnglishGridExpanded = true
+                    self.activeEnglishTab = .predictions
+                    self.refreshEnglishPredictionsForExpandedMode()
+                }
+                self.showEnglishPredictionPanel(client: activeClient)
             },
             onDismiss: { [weak self] in
                 guard let self else { return }
@@ -566,15 +821,25 @@ final class VolleyInputController: IMKInputController {
         let settings = VolleySettings.shared
         guard settings.enableEnglishPrediction,
               !IsSecureEventInputEnabled(),
-              englishWordBuffer.count >= 2,
               let predictor = VolleyEngineProvider.shared.englishPredictor else {
+            dismissEnglishPredictions(clearBuffer: false)
+            return
+        }
+
+        if isEnglishGridExpanded, case .pack = activeEnglishTab {
+            highlightedEnglishIndex = 0
+            showEnglishPredictionPanel(client: client)
+            return
+        }
+
+        guard englishWordBuffer.count >= 2 else {
             dismissEnglishPredictions(clearBuffer: false)
             return
         }
 
         let preds = predictor.predictions(
             forPrefix: englishWordBuffer,
-            limit: 5,
+            limit: isEnglishGridExpanded ? 90 : max(1, settings.pageSize),
             useUserMemory: settings.enableUserLearning
         )
         guard !preds.isEmpty else {
@@ -591,6 +856,7 @@ final class VolleyInputController: IMKInputController {
 
     override func activateServer(_ sender: Any!) {
         super.activateServer(sender)
+        _ = TerminalAppDetector.shared
         SystemCapsLockSwitchManager.disableIfConfigured()
         shiftPressedAlone = false
         clearChordTracking()
@@ -1058,27 +1324,47 @@ final class VolleyInputController: IMKInputController {
             dismissEnglishPredictions(clearBuffer: true)
         }
 
-        if !englishWordBuffer.isEmpty || !activeEnglishPredictions.isEmpty {
-            // IMK fallback for top-row 1–5 selection when CGEventTap is inactive
+        let panelVisible = EnglishPredictionPanelController.shared.isVisible
+        if !englishWordBuffer.isEmpty || !activeEnglishPredictions.isEmpty || panelVisible {
+            let itemCount = activeEnglishItemCount()
+            let cols = max(1, VolleySettings.shared.pageSize)
+            let pageStep = cols * EnglishPredictionViewModel.expandedVisibleRows
+
+            // IMK fallback for top-row 1..pageSize when CGEventTap is inactive
             if !hasShift,
-               !activeEnglishPredictions.isEmpty,
-               let digitIdx = Self.englishPredictionDigitIndex(forKeyCode: keyCode),
-               digitIdx < activeEnglishPredictions.count {
-                acceptEnglishPrediction(at: digitIdx, client: client)
-                return true
+               itemCount > 0,
+               let digitIdx = Self.englishPredictionDigitIndex(forKeyCode: keyCode) {
+                if isEnglishGridExpanded {
+                    if digitIdx < cols {
+                        let rowStart = (highlightedEnglishIndex / cols) * cols
+                        let target = rowStart + digitIdx
+                        if target < itemCount {
+                            acceptActiveEnglishItem(at: target, client: client)
+                            return true
+                        }
+                    }
+                } else if digitIdx < itemCount {
+                    acceptActiveEnglishItem(at: digitIdx, client: client)
+                    return true
+                }
             }
 
             switch keyCode {
-            case 48: // Tab -> append highlighted completion suffix (IMK fallback when CGEventTap is inactive)
-                if !hasShift && !activeEnglishPredictions.isEmpty {
-                    acceptEnglishPrediction(at: highlightedEnglishIndex, client: client)
+            case 48: // Tab -> pass through in terminal apps for Shell/Linux completion; commit elsewhere (IMK fallback)
+                if TerminalAppDetector.shared.isFrontmostAppTerminal(clientBundleID: client.bundleIdentifier()) {
+                    dismissEnglishPredictions(clearBuffer: true)
+                    return false
+                }
+                if !hasShift && itemCount > 0 {
+                    let idx = min(max(highlightedEnglishIndex, 0), itemCount - 1)
+                    acceptActiveEnglishItem(at: idx, client: client)
                     return true
                 }
                 dismissEnglishPredictions(clearBuffer: true)
                 return false
 
             case 53: // Esc -> hide prediction bar while keeping committed letters intact
-                if !activeEnglishPredictions.isEmpty {
+                if itemCount > 0 || panelVisible {
                     dismissEnglishPredictions(clearBuffer: true)
                     return true
                 }
@@ -1090,7 +1376,7 @@ final class VolleyInputController: IMKInputController {
                     if !englishWordBuffer.isEmpty {
                         englishWordBuffer.removeLast()
                     }
-                    if englishWordBuffer.count >= 2 {
+                    if englishWordBuffer.count >= 2 || (isEnglishGridExpanded && activeEnglishTab != .predictions) {
                         let expectedBuffer = englishWordBuffer
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.015) { [weak self] in
                             guard let self,
@@ -1104,25 +1390,91 @@ final class VolleyInputController: IMKInputController {
                 }
                 return false
 
-            case 125: // Down Arrow -> next prediction (IMK fallback)
-                if !hasShift && !activeEnglishPredictions.isEmpty {
-                    highlightedEnglishIndex = (highlightedEnglishIndex + 1) % activeEnglishPredictions.count
+            case 125: // Down Arrow -> expand or move down 1 row (IMK fallback)
+                if !hasShift && (itemCount > 0 || panelVisible) {
+                    if isEnglishGridExpanded {
+                        if itemCount > 0 {
+                            highlightedEnglishIndex = min(itemCount - 1, highlightedEnglishIndex + cols)
+                        }
+                    } else {
+                        isEnglishGridExpanded = true
+                        activeEnglishTab = .predictions
+                        refreshEnglishPredictionsForExpandedMode()
+                        let expandedCount = activeEnglishItemCount()
+                        if highlightedEnglishIndex < cols && expandedCount > cols {
+                            highlightedEnglishIndex = min(expandedCount - 1, highlightedEnglishIndex + cols)
+                        }
+                    }
                     showEnglishPredictionPanel(client: client)
                     return true
                 }
                 dismissEnglishPredictions(clearBuffer: true)
                 return false
 
-            case 126: // Up Arrow -> previous prediction (IMK fallback)
-                if !hasShift && !activeEnglishPredictions.isEmpty {
-                    highlightedEnglishIndex = (highlightedEnglishIndex - 1 + activeEnglishPredictions.count) % activeEnglishPredictions.count
+            case 126: // Up Arrow -> move up 1 row / collapse (IMK fallback)
+                if !hasShift && (itemCount > 0 || panelVisible) {
+                    if isEnglishGridExpanded {
+                        if highlightedEnglishIndex < cols {
+                            isEnglishGridExpanded = false
+                            activeEnglishTab = .predictions
+                            highlightedEnglishIndex = min(highlightedEnglishIndex, max(0, min(activeEnglishPredictions.count, cols) - 1))
+                        } else {
+                            highlightedEnglishIndex = max(0, highlightedEnglishIndex - cols)
+                        }
+                    } else if itemCount > 0 {
+                        highlightedEnglishIndex = (highlightedEnglishIndex - 1 + itemCount) % itemCount
+                    }
                     showEnglishPredictionPanel(client: client)
                     return true
                 }
                 dismissEnglishPredictions(clearBuffer: true)
                 return false
 
-            case 49, 36, 76: // Space / Return / Keypad Enter -> learn word, hide bar, pass straight through
+            case 123: // Left Arrow -> move left in expanded matrix (IMK fallback)
+                if !hasShift && isEnglishGridExpanded && itemCount > 0 {
+                    highlightedEnglishIndex = max(0, highlightedEnglishIndex - 1)
+                    showEnglishPredictionPanel(client: client)
+                    return true
+                }
+                dismissEnglishPredictions(clearBuffer: true)
+                return false
+
+            case 124: // Right Arrow -> move right in expanded matrix (IMK fallback)
+                if !hasShift && isEnglishGridExpanded && itemCount > 0 {
+                    highlightedEnglishIndex = min(itemCount - 1, highlightedEnglishIndex + 1)
+                    showEnglishPredictionPanel(client: client)
+                    return true
+                }
+                dismissEnglishPredictions(clearBuffer: true)
+                return false
+
+            case 27, 33: // `-` or `[` -> page up 5 rows when expanded (IMK fallback)
+                if !hasShift && isEnglishGridExpanded && itemCount > 0 {
+                    highlightedEnglishIndex = max(0, highlightedEnglishIndex - pageStep)
+                    showEnglishPredictionPanel(client: client)
+                    return true
+                }
+                break
+
+            case 24, 30: // `=` or `]` -> page down 5 rows when expanded (IMK fallback)
+                if !hasShift && isEnglishGridExpanded && itemCount > 0 {
+                    highlightedEnglishIndex = min(itemCount - 1, highlightedEnglishIndex + pageStep)
+                    showEnglishPredictionPanel(client: client)
+                    return true
+                }
+                break
+
+            case 36, 76: // Return / Keypad Enter -> commit when expanded, else pass through
+                if isEnglishGridExpanded && itemCount > 0 {
+                    let idx = min(max(highlightedEnglishIndex, 0), itemCount - 1)
+                    acceptActiveEnglishItem(at: idx, client: client)
+                    return true
+                }
+                recordCompletedEnglishWordIfEligible()
+                dismissEnglishPredictions(clearBuffer: true)
+                return false
+
+            case 49: // Space -> learn word, hide bar, pass straight through
                 recordCompletedEnglishWordIfEligible()
                 dismissEnglishPredictions(clearBuffer: true)
                 return false
@@ -1320,6 +1672,10 @@ final class VolleyInputController: IMKInputController {
             // Handle active AI completion suggestion before normal idle keys
             if let suggestion = activeCompletionText {
                 if !hasShift && keyCode == settings.llmAcceptKey.keyCode {
+                    if keyCode == 48 && TerminalAppDetector.shared.isFrontmostAppTerminal(clientBundleID: client.bundleIdentifier()) {
+                        dismissAICompletion()
+                        return false
+                    }
                     dismissAICompletion()
                     insertCommittedText(suggestion, client: client)
                     completionContextBuffer.append(suggestion)
@@ -1430,6 +1786,17 @@ final class VolleyInputController: IMKInputController {
                 return true
 
             default:
+                if !hasShift, chars.count == 1, let ch = chars.first, ch >= "1" && ch <= "9" {
+                    let digitIdx = Int(ch.asciiValue! - Character("1").asciiValue!)
+                    if digitIdx < cols {
+                        let rowStart = (selectedSymbolIndex / cols) * cols
+                        let target = rowStart + digitIdx
+                        if target < symbols.count {
+                            commitUnicodeSymbol(symbols[target], session: session, client: client)
+                        }
+                    }
+                    return true
+                }
                 if !hasShift && (rawChars == "-" || rawChars == "[") {
                     selectedSymbolIndex = max(0, selectedSymbolIndex - pageStep)
                     refreshCompositionUI(session: session, client: client)
@@ -1767,6 +2134,16 @@ final class VolleyInputController: IMKInputController {
                 self.clearChordTracking()
                 self.resetExpandedCandidateState()
                 self.applyCommitResult(result, session: session, client: activeClient)
+            },
+            onHoverIndex: { [weak self] absIdx in
+                guard let self else { return }
+                if case .unicode = self.activeExpandedTab {
+                    self.selectedSymbolIndex = absIdx
+                    CandidatePanelController.shared.updateHoveredSelection(index: absIdx, isUnicode: true)
+                } else if let session = self.session {
+                    session.select(index: absIdx)
+                    CandidatePanelController.shared.updateHoveredSelection(index: absIdx, isUnicode: false)
+                }
             },
             onSelectTab: { [weak self] newTab in
                 guard let self,

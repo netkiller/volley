@@ -3,19 +3,39 @@
 //  volley
 //
 //  Lightweight, non-activating floating bar displaying English word predictions
-//  near the cursor when typing in English mode.
+//  near the cursor when typing in English mode, with a downward-expanding 5 × N
+//  matrix grid (N = pageSize from Preferences, e.g. 5 × 9) + developer lexicon
+//  category rail (SQL, Linux, DevOps, Java, Python, Rust, Go, Swift, JS/TS, C/C++).
 //
 
 import AppKit
 import Combine
 import SwiftUI
 
+enum EnglishPredictionPanelTab: Equatable, Hashable {
+    case predictions
+    case pack(id: String)
+}
+
 final class EnglishPredictionViewModel: ObservableObject {
+    static let expandedVisibleRows: Int = 5
+
     @Published var typedPrefix: String = ""
     @Published var predictions: [EnglishPrediction] = []
+    @Published var packTerms: [String] = []
+    @Published var packTabs: [EnglishLexiconTabInfo] = []
+    @Published var columnsPerRow: Int = 5
     @Published var highlightedIndex: Int = 0
+    @Published var isExpanded: Bool = false
+    @Published var activeTab: EnglishPredictionPanelTab = .predictions
+    @Published var showTabAcceptBadge: Bool = true
+    @Published var scrollRequestSerial: UInt64 = 0
 
-    var onSelectIndex: ((Int) -> Void)?
+    var onSelectPredictionIndex: ((Int) -> Void)?
+    var onSelectPackTerm: ((String) -> Void)?
+    var onHoverIndex: ((Int) -> Void)?
+    var onSelectTab: ((EnglishPredictionPanelTab) -> Void)?
+    var onToggleExpanded: (() -> Void)?
     var onDismiss: (() -> Void)?
 }
 
@@ -23,11 +43,26 @@ private struct EnglishPredictionBarView: View {
     @ObservedObject var model: EnglishPredictionViewModel
 
     var body: some View {
-        HStack(spacing: 4) {
-            ForEach(Array(model.predictions.enumerated()), id: \.offset) { idx, pred in
+        Group {
+            if model.isExpanded {
+                expandedMatrixView
+            } else {
+                compactSingleRowView
+            }
+        }
+        .fixedSize()
+    }
+
+    // MARK: - Collapsed: Single-Row English Prediction Bar + Expand Button
+
+    private var compactSingleRowView: some View {
+        let maxCols = max(1, model.columnsPerRow)
+        let visiblePredictions = Array(model.predictions.prefix(maxCols))
+        return HStack(spacing: 4) {
+            ForEach(Array(visiblePredictions.enumerated()), id: \.offset) { idx, pred in
                 let isHighlighted = (idx == model.highlightedIndex)
                 Button {
-                    model.onSelectIndex?(idx)
+                    model.onSelectPredictionIndex?(idx)
                 } label: {
                     HStack(alignment: .firstTextBaseline, spacing: 4) {
                         Text("\(idx + 1)")
@@ -43,7 +78,7 @@ private struct EnglishPredictionBarView: View {
                                 .foregroundStyle(isHighlighted ? Color.white.opacity(0.92) : .secondary)
                         }
 
-                        if isHighlighted {
+                        if isHighlighted && model.showTabAcceptBadge {
                             Text("Tab")
                                 .font(.system(size: 9.5, weight: .semibold, design: .rounded))
                                 .foregroundStyle(Color.white.opacity(0.9))
@@ -66,20 +101,276 @@ private struct EnglishPredictionBarView: View {
                 .buttonStyle(.plain)
             }
 
+            Rectangle()
+                .fill(Color.secondary.opacity(0.22))
+                .frame(width: 0.75, height: 18)
+                .padding(.horizontal, 2)
+
             Button {
-                model.onDismiss?()
+                model.onToggleExpanded?()
             } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(.tertiary)
-                    .padding(3)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help("关闭单词预测 (Esc)")
+            .help("向下展开更多预测与开发词库 (SQL / Linux / Java / Python...) (↓)")
         }
         .padding(.horizontal, 7)
         .padding(.vertical, 5)
-        .fixedSize()
+    }
+
+    // MARK: - Expanded: 5 × N Matrix Grid (N = pageSize) + Developer Lexicon Category Rail
+
+    private var expandedMatrixView: some View {
+        let columns = max(1, model.columnsPerRow)
+        let visibleRows = EnglishPredictionViewModel.expandedVisibleRows
+        let rowHeight: CGFloat = 32
+        let rowSpacing: CGFloat = 3
+        let colSpacing: CGFloat = columns >= 8 ? 3 : 4
+        let listHeight = CGFloat(visibleRows) * rowHeight + CGFloat(max(0, visibleRows - 1)) * rowSpacing + 4
+
+        let isPackTab: Bool
+        let totalCount: Int
+        switch model.activeTab {
+        case .predictions:
+            isPackTab = false
+            totalCount = model.predictions.count
+        case .pack:
+            isPackTab = true
+            totalCount = model.packTerms.count
+        }
+
+        let rowCount = max(1, (totalCount + columns - 1) / columns)
+        let activeRow = min(max(0, model.highlightedIndex / columns), max(0, rowCount - 1))
+
+        let cellWidth: CGFloat = {
+            switch columns {
+            case ...5: return 148
+            case 6: return 134
+            case 7: return 122
+            case 8: return 112
+            default: return 106
+            }
+        }()
+        let cellHorizontalPad: CGFloat = columns >= 8 ? 4 : 5
+        let cellOuterWidth = cellWidth + cellHorizontalPad * 2
+        let gridWidth = cellOuterWidth * CGFloat(columns) + CGFloat(columns - 1) * colSpacing
+
+        return HStack(alignment: .top, spacing: 0) {
+            ScrollViewReader { proxy in
+                ScrollView(.vertical, showsIndicators: rowCount > visibleRows) {
+                    LazyVStack(alignment: .leading, spacing: rowSpacing) {
+                        ForEach(0..<rowCount, id: \.self) { rowIdx in
+                            let rowStart = rowIdx * columns
+                            let rowEnd = min(rowStart + columns, totalCount)
+                            let isActiveRow = (rowIdx == activeRow)
+
+                            HStack(spacing: colSpacing) {
+                                ForEach(0..<columns, id: \.self) { colIdx in
+                                    let absIdx = rowStart + colIdx
+                                    if absIdx < rowEnd {
+                                        let isSelected = (absIdx == model.highlightedIndex)
+                                        if isPackTab {
+                                            let term = model.packTerms[absIdx]
+                                            Button {
+                                                model.onSelectPackTerm?(term)
+                                            } label: {
+                                                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                                                    Text(isActiveRow ? "\(colIdx + 1)" : "")
+                                                        .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                                                        .foregroundStyle(isSelected ? Color.white.opacity(0.85) : .secondary)
+                                                        .frame(width: 11, alignment: .trailing)
+                                                    Text(term)
+                                                        .font(.system(size: 13, weight: isSelected ? .medium : .regular, design: .monospaced))
+                                                        .foregroundStyle(isSelected ? Color.white : .primary)
+                                                        .lineLimit(1)
+                                                        .truncationMode(.tail)
+                                                    Spacer(minLength: 0)
+                                                }
+                                                .frame(width: cellWidth, height: rowHeight - 2, alignment: .leading)
+                                                .padding(.horizontal, cellHorizontalPad)
+                                                .background(
+                                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                                        .fill(isSelected ? Color.accentColor : Color.clear)
+                                                )
+                                                .contentShape(Rectangle())
+                                            }
+                                            .buttonStyle(.plain)
+                                            .help(term)
+                                            .onHover { hovering in
+                                                if hovering {
+                                                    model.onHoverIndex?(absIdx)
+                                                }
+                                            }
+                                        } else {
+                                            let pred = model.predictions[absIdx]
+                                            Button {
+                                                model.onSelectPredictionIndex?(absIdx)
+                                            } label: {
+                                                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                                                    Text(isActiveRow ? "\(colIdx + 1)" : "")
+                                                        .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                                                        .foregroundStyle(isSelected ? Color.white.opacity(0.85) : .secondary)
+                                                        .frame(width: 11, alignment: .trailing)
+                                                    HStack(spacing: 0) {
+                                                        Text(model.typedPrefix)
+                                                            .font(.system(size: 13, weight: .semibold))
+                                                            .foregroundStyle(isSelected ? Color.white : .primary)
+                                                        Text(pred.completionSuffix)
+                                                            .font(.system(size: 13, weight: .regular))
+                                                            .foregroundStyle(isSelected ? Color.white.opacity(0.92) : .secondary)
+                                                    }
+                                                    .lineLimit(1)
+                                                    .truncationMode(.tail)
+                                                    Spacer(minLength: 0)
+                                                }
+                                                .frame(width: cellWidth, height: rowHeight - 2, alignment: .leading)
+                                                .padding(.horizontal, cellHorizontalPad)
+                                                .background(
+                                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                                        .fill(isSelected ? Color.accentColor : Color.clear)
+                                                )
+                                                .contentShape(Rectangle())
+                                            }
+                                            .buttonStyle(.plain)
+                                            .help(pred.word)
+                                            .onHover { hovering in
+                                                if hovering {
+                                                    model.onHoverIndex?(absIdx)
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        Color.clear
+                                            .frame(width: cellOuterWidth, height: rowHeight - 2)
+                                            .contentShape(Rectangle())
+                                            .onHover { hovering in
+                                                if hovering && rowStart < rowEnd {
+                                                    model.onHoverIndex?(rowEnd - 1)
+                                                }
+                                            }
+                                    }
+                                }
+                            }
+                            .frame(height: rowHeight)
+                            .background(
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .fill(isActiveRow ? Color.secondary.opacity(0.08) : Color.clear)
+                            )
+                            .id(rowIdx)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                    .padding(.trailing, 10)
+                }
+                .frame(
+                    width: gridWidth + 12,
+                    height: listHeight
+                )
+                .onAppear {
+                    if activeRow > 0 {
+                        proxy.scrollTo(activeRow, anchor: .center)
+                    }
+                }
+                .onChange(of: model.scrollRequestSerial) { _, _ in
+                    proxy.scrollTo(activeRow, anchor: .center)
+                }
+                .onChange(of: model.activeTab) { _, _ in
+                    proxy.scrollTo(0, anchor: .top)
+                }
+            }
+
+            Rectangle()
+                .fill(Color.secondary.opacity(0.22))
+                .frame(width: 0.75, height: listHeight - 4)
+                .padding(.vertical, 2)
+                .padding(.horizontal, 4)
+
+            rightCategoryRail(totalHeight: listHeight)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+    }
+
+    private func rightCategoryRail(totalHeight: CGFloat) -> some View {
+        let railWidth: CGFloat = 78
+        return VStack(spacing: 4) {
+            Button {
+                model.onToggleExpanded?()
+            } label: {
+                Image(systemName: "chevron.up")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: railWidth, height: 22)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("收起为单行预测栏")
+
+            Rectangle()
+                .fill(Color.secondary.opacity(0.18))
+                .frame(width: railWidth - 8, height: 0.75)
+
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(spacing: 2) {
+                    railTabButton(
+                        tab: .predictions,
+                        systemImage: "textformat.abc",
+                        title: "预测",
+                        tooltip: "返回英文单词预测",
+                        width: railWidth
+                    )
+                    ForEach(model.packTabs) { packTab in
+                        railTabButton(
+                            tab: .pack(id: packTab.id),
+                            systemImage: packTab.icon,
+                            title: packTab.shortTitle,
+                            tooltip: packTab.fullName,
+                            width: railWidth
+                        )
+                    }
+                }
+                .padding(.vertical, 1)
+            }
+            .frame(width: railWidth, height: max(40, totalHeight - 31))
+        }
+        .frame(width: railWidth, height: totalHeight, alignment: .top)
+    }
+
+    private func railTabButton(
+        tab: EnglishPredictionPanelTab,
+        systemImage: String,
+        title: String,
+        tooltip: String,
+        width: CGFloat
+    ) -> some View {
+        let isActive = (model.activeTab == tab)
+        return Button {
+            model.onSelectTab?(tab)
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .frame(width: 15, alignment: .center)
+                Text(title)
+                    .font(.system(size: 11.5, weight: isActive ? .semibold : .regular))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            .foregroundStyle(isActive ? Color.white : .primary)
+            .frame(width: width - 2, height: 22, alignment: .leading)
+            .padding(.horizontal, 4)
+            .background(
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .fill(isActive ? Color.accentColor : Color.clear)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(tooltip)
     }
 }
 
@@ -109,6 +400,7 @@ final class EnglishPredictionPanelController {
         panel.hasShadow = true
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         panel.ignoresMouseEvents = false
+        panel.acceptsMouseMovedEvents = true
 
         effectView = NSVisualEffectView(frame: initialRect)
         effectView.material = .popover
@@ -140,26 +432,56 @@ final class EnglishPredictionPanelController {
     func update(
         typedPrefix: String,
         predictions: [EnglishPrediction],
+        packTerms: [String],
+        packTabs: [EnglishLexiconTabInfo],
+        pageSize: Int,
         highlightedIndex: Int,
+        isExpanded: Bool,
+        activeTab: EnglishPredictionPanelTab,
+        showTabAcceptBadge: Bool = true,
         cursorRect: NSRect,
-        onSelectIndex: @escaping (Int) -> Void,
+        onSelectPredictionIndex: @escaping (Int) -> Void,
+        onSelectPackTerm: @escaping (String) -> Void,
+        onHoverIndex: @escaping (Int) -> Void,
+        onSelectTab: @escaping (EnglishPredictionPanelTab) -> Void,
+        onToggleExpanded: @escaping () -> Void,
         onDismiss: @escaping () -> Void
     ) {
-        guard !predictions.isEmpty else {
+        let activeCount: Int = {
+            if isExpanded, case .pack = activeTab {
+                return packTerms.count
+            }
+            return predictions.count
+        }()
+        guard activeCount > 0 || (isExpanded && !packTabs.isEmpty) else {
             hide()
             return
         }
 
+        let cols = max(1, pageSize)
         viewModel.typedPrefix = typedPrefix
         viewModel.predictions = predictions
-        viewModel.highlightedIndex = min(max(highlightedIndex, 0), predictions.count - 1)
-        viewModel.onSelectIndex = onSelectIndex
+        viewModel.packTerms = packTerms
+        viewModel.packTabs = packTabs
+        viewModel.columnsPerRow = cols
+        viewModel.isExpanded = isExpanded
+        viewModel.activeTab = isExpanded ? activeTab : .predictions
+        viewModel.showTabAcceptBadge = showTabAcceptBadge
+        viewModel.highlightedIndex = min(max(highlightedIndex, 0), max(0, activeCount - 1))
+        viewModel.scrollRequestSerial &+= 1
+        viewModel.onSelectPredictionIndex = onSelectPredictionIndex
+        viewModel.onSelectPackTerm = onSelectPackTerm
+        viewModel.onHoverIndex = onHoverIndex
+        viewModel.onSelectTab = onSelectTab
+        viewModel.onToggleExpanded = onToggleExpanded
         viewModel.onDismiss = onDismiss
 
         hostingView.layoutSubtreeIfNeeded()
         let contentSize = hostingView.fittingSize
+        let screenWidth = targetVisibleFrame(near: cursorRect).width
+        let maxWidth = max(480, screenWidth - 16)
         let panelSize = NSSize(
-            width: min(max(contentSize.width, 90), 680),
+            width: min(max(contentSize.width, 90), maxWidth),
             height: max(contentSize.height, 30)
         )
 
@@ -171,9 +493,28 @@ final class EnglishPredictionPanelController {
         installOutsideClickMonitorIfNeeded()
     }
 
+    func updateHoveredSelection(index: Int) {
+        let activeCount: Int
+        if viewModel.isExpanded, case .pack = viewModel.activeTab {
+            activeCount = viewModel.packTerms.count
+        } else {
+            activeCount = viewModel.predictions.count
+        }
+        let clamped = min(max(0, index), max(0, activeCount - 1))
+        if viewModel.highlightedIndex != clamped {
+            viewModel.highlightedIndex = clamped
+        }
+    }
+
     func hide() {
         removeOutsideClickMonitor()
-        viewModel.onSelectIndex = nil
+        viewModel.isExpanded = false
+        viewModel.activeTab = .predictions
+        viewModel.onSelectPredictionIndex = nil
+        viewModel.onSelectPackTerm = nil
+        viewModel.onHoverIndex = nil
+        viewModel.onSelectTab = nil
+        viewModel.onToggleExpanded = nil
         viewModel.onDismiss = nil
         if panel.isVisible {
             panel.orderOut(nil)
@@ -199,6 +540,19 @@ final class EnglishPredictionPanelController {
         }
     }
 
+    private func targetVisibleFrame(near cursorRect: NSRect) -> NSRect {
+        let anchorPoint: NSPoint
+        if cursorRect.origin == .zero && cursorRect.size == .zero {
+            anchorPoint = NSEvent.mouseLocation
+        } else {
+            anchorPoint = cursorRect.origin
+        }
+        let targetScreen = NSScreen.screens.first(where: { $0.frame.contains(anchorPoint) })
+            ?? NSScreen.main
+            ?? NSScreen.screens.first
+        return targetScreen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+    }
+
     private func computeOrigin(for size: NSSize, near cursorRect: NSRect) -> NSPoint {
         let anchorRect: NSRect
         if cursorRect.origin == .zero && cursorRect.size == .zero {
@@ -208,10 +562,7 @@ final class EnglishPredictionPanelController {
             anchorRect = cursorRect
         }
 
-        let targetScreen = NSScreen.screens.first(where: { $0.frame.contains(anchorRect.origin) })
-            ?? NSScreen.main
-            ?? NSScreen.screens.first
-        let visibleFrame = targetScreen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let visibleFrame = targetVisibleFrame(near: cursorRect)
 
         let gap: CGFloat = 6
         var x = anchorRect.minX

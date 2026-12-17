@@ -3,8 +3,9 @@
 //  volley
 //
 //  Native macOS-style single-row floating candidate bar (no pinyin header above)
-//  with downward-expanding 5 × N matrix grid (5 visible rows × pageSize columns,
-//  no 1-5 index badges when expanded), plus brief mode indicator HUD.
+//  with downward-expanding 5 × N matrix grid (5 visible rows × pageSize columns;
+//  active row shows 1..N numbers and responds to both keyboard & mouse hover),
+//  plus right-side Unicode emoji/symbol/flag category rail and mode indicator HUD.
 //
 
 import AppKit
@@ -23,9 +24,11 @@ final class CandidateViewModel: ObservableObject {
     @Published var activeTab: CandidatePanelTab = .candidates
     @Published var unicodeSymbols: [String] = []
     @Published var selectedSymbolIndex: Int = 0
+    @Published var scrollRequestSerial: UInt64 = 0
 
     var onSelectIndexInPage: ((Int) -> Void)?
     var onSelectAbsoluteIndex: ((Int) -> Void)?
+    var onHoverIndex: ((Int) -> Void)?
     var onSelectTab: ((CandidatePanelTab) -> Void)?
     var onSelectUnicodeSymbol: ((String) -> Void)?
     var onToggleExpanded: (() -> Void)?
@@ -125,19 +128,20 @@ private struct CandidateBarView: View {
         let rowCount = max(1, (totalCount + columns - 1) / columns)
         let activeRow = min(max(0, currentIndex / columns), max(0, rowCount - 1))
 
-        // Keep cell width anchored to the current candidates so switching tabs never shifts the panel under the pointer
+        // Keep cell width anchored to the current candidates (with room for 1..N digit on active row)
+        // so switching tabs or moving hover across rows never shifts the panel under the pointer.
         let sampleCount = columns * visibleRows
         let maxChars = model.allCandidates.prefix(sampleCount).map(\.text.count).max() ?? 2
         let cellWidth: CGFloat = {
             switch maxChars {
-            case 0...1: return 40
-            case 2: return 54
-            case 3: return 68
-            case 4: return 82
-            default: return 96
+            case 0...1: return 48
+            case 2: return 64
+            case 3: return 78
+            case 4: return 92
+            default: return 106
             }
         }()
-        let cellOuterWidth = cellWidth + 12
+        let cellOuterWidth = cellWidth + 10
         let gridWidth = cellOuterWidth * CGFloat(columns) + CGFloat(columns - 1) * colSpacing
 
         return HStack(alignment: .top, spacing: 0) {
@@ -147,6 +151,7 @@ private struct CandidateBarView: View {
                         ForEach(0..<rowCount, id: \.self) { rowIdx in
                             let rowStart = rowIdx * columns
                             let rowEnd = min(rowStart + columns, totalCount)
+                            let isActiveRow = (rowIdx == activeRow)
 
                             HStack(spacing: colSpacing) {
                                 ForEach(0..<columns, id: \.self) { colIdx in
@@ -158,48 +163,82 @@ private struct CandidateBarView: View {
                                             Button {
                                                 model.onSelectUnicodeSymbol?(symbol)
                                             } label: {
-                                                Text(symbol)
-                                                    .font(.system(size: isEmojiStyle ? 20 : 16.5, weight: .regular))
-                                                    .foregroundStyle(isSelected ? Color.white : .primary)
-                                                    .lineLimit(1)
-                                                    .minimumScaleFactor(0.7)
-                                                    .frame(width: cellWidth, height: rowHeight - 2, alignment: .center)
-                                                    .padding(.horizontal, 6)
-                                                    .background(
-                                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                                            .fill(isSelected ? Color.accentColor : Color.clear)
-                                                    )
-                                                    .contentShape(Rectangle())
+                                                HStack(alignment: .center, spacing: 3) {
+                                                    Text(isActiveRow ? "\(colIdx + 1)" : "")
+                                                        .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                                                        .foregroundStyle(isSelected ? Color.white.opacity(0.85) : .secondary)
+                                                        .frame(width: 11, alignment: .trailing)
+                                                    Text(symbol)
+                                                        .font(.system(size: isEmojiStyle ? 19 : 16, weight: .regular))
+                                                        .foregroundStyle(isSelected ? Color.white : .primary)
+                                                        .lineLimit(1)
+                                                        .minimumScaleFactor(0.7)
+                                                        .frame(maxWidth: .infinity, alignment: .center)
+                                                }
+                                                .frame(width: cellWidth, height: rowHeight - 2, alignment: .leading)
+                                                .padding(.horizontal, 5)
+                                                .background(
+                                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                                        .fill(isSelected ? Color.accentColor : Color.clear)
+                                                )
+                                                .contentShape(Rectangle())
                                             }
                                             .buttonStyle(.plain)
+                                            .onHover { hovering in
+                                                if hovering {
+                                                    model.onHoverIndex?(absIdx)
+                                                }
+                                            }
                                         } else {
                                             let candidate = model.allCandidates[absIdx]
                                             let isSelected = (absIdx == model.selectedIndex)
                                             Button {
                                                 model.onSelectAbsoluteIndex?(absIdx)
                                             } label: {
-                                                Text(candidate.text)
-                                                    .font(.system(size: 15.5, weight: isSelected ? .medium : .regular))
-                                                    .foregroundStyle(isSelected ? Color.white : .primary)
-                                                    .lineLimit(1)
-                                                    .truncationMode(.tail)
-                                                    .frame(width: cellWidth, height: rowHeight - 2, alignment: .center)
-                                                    .padding(.horizontal, 6)
-                                                    .background(
-                                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                                            .fill(isSelected ? Color.accentColor : Color.clear)
-                                                    )
-                                                    .contentShape(Rectangle())
+                                                HStack(alignment: .firstTextBaseline, spacing: 3) {
+                                                    Text(isActiveRow ? "\(colIdx + 1)" : "")
+                                                        .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                                                        .foregroundStyle(isSelected ? Color.white.opacity(0.85) : .secondary)
+                                                        .frame(width: 11, alignment: .trailing)
+                                                    Text(candidate.text)
+                                                        .font(.system(size: 15.5, weight: isSelected ? .medium : .regular))
+                                                        .foregroundStyle(isSelected ? Color.white : .primary)
+                                                        .lineLimit(1)
+                                                        .truncationMode(.tail)
+                                                    Spacer(minLength: 0)
+                                                }
+                                                .frame(width: cellWidth, height: rowHeight - 2, alignment: .leading)
+                                                .padding(.horizontal, 5)
+                                                .background(
+                                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                                        .fill(isSelected ? Color.accentColor : Color.clear)
+                                                )
+                                                .contentShape(Rectangle())
                                             }
                                             .buttonStyle(.plain)
+                                            .onHover { hovering in
+                                                if hovering {
+                                                    model.onHoverIndex?(absIdx)
+                                                }
+                                            }
                                         }
                                     } else {
                                         Color.clear
                                             .frame(width: cellOuterWidth, height: rowHeight - 2)
+                                            .contentShape(Rectangle())
+                                            .onHover { hovering in
+                                                if hovering && rowStart < rowEnd {
+                                                    model.onHoverIndex?(rowEnd - 1)
+                                                }
+                                            }
                                     }
                                 }
                             }
                             .frame(height: rowHeight)
+                            .background(
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .fill(isActiveRow ? Color.secondary.opacity(0.08) : Color.clear)
+                            )
                             .id(rowIdx)
                         }
                     }
@@ -215,8 +254,8 @@ private struct CandidateBarView: View {
                         proxy.scrollTo(activeRow, anchor: .center)
                     }
                 }
-                .onChange(of: activeRow) { _, targetRow in
-                    proxy.scrollTo(targetRow, anchor: .center)
+                .onChange(of: model.scrollRequestSerial) { _, _ in
+                    proxy.scrollTo(activeRow, anchor: .center)
                 }
                 .onChange(of: model.activeTab) { _, _ in
                     proxy.scrollTo(0, anchor: .top)
@@ -343,6 +382,7 @@ final class CandidatePanelController {
         panel.hasShadow = true
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         panel.ignoresMouseEvents = false
+        panel.acceptsMouseMovedEvents = true
 
         effectView = NSVisualEffectView(frame: initialRect)
         effectView.material = .popover
@@ -380,6 +420,7 @@ final class CandidatePanelController {
         cursorRect: NSRect,
         onSelectIndexInPage: @escaping (Int) -> Void,
         onSelectAbsoluteIndex: @escaping (Int) -> Void,
+        onHoverIndex: @escaping (Int) -> Void,
         onSelectTab: @escaping (CandidatePanelTab) -> Void,
         onSelectUnicodeSymbol: @escaping (String) -> Void,
         onToggleExpanded: @escaping () -> Void
@@ -399,8 +440,10 @@ final class CandidatePanelController {
         viewModel.activeTab = isExpanded ? activeTab : .candidates
         viewModel.unicodeSymbols = unicodeSymbols
         viewModel.selectedSymbolIndex = min(max(0, selectedSymbolIndex), max(0, unicodeSymbols.count - 1))
+        viewModel.scrollRequestSerial &+= 1
         viewModel.onSelectIndexInPage = onSelectIndexInPage
         viewModel.onSelectAbsoluteIndex = onSelectAbsoluteIndex
+        viewModel.onHoverIndex = onHoverIndex
         viewModel.onSelectTab = onSelectTab
         viewModel.onSelectUnicodeSymbol = onSelectUnicodeSymbol
         viewModel.onToggleExpanded = onToggleExpanded
@@ -416,6 +459,20 @@ final class CandidatePanelController {
         panel.setFrame(NSRect(origin: origin, size: panelSize), display: true)
         if !panel.isVisible {
             panel.orderFront(nil)
+        }
+    }
+
+    func updateHoveredSelection(index: Int, isUnicode: Bool) {
+        if isUnicode {
+            let clamped = min(max(0, index), max(0, viewModel.unicodeSymbols.count - 1))
+            if viewModel.selectedSymbolIndex != clamped {
+                viewModel.selectedSymbolIndex = clamped
+            }
+        } else {
+            let clamped = min(max(0, index), max(0, viewModel.allCandidates.count - 1))
+            if viewModel.selectedIndex != clamped {
+                viewModel.selectedIndex = clamped
+            }
         }
     }
 

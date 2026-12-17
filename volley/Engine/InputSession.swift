@@ -185,6 +185,11 @@ public nonisolated final class InputSession {
         selectedIndex = min(max(0, selectedIndex + delta), candidates.count - 1)
     }
 
+    public func select(index: Int) {
+        guard !candidates.isEmpty else { return }
+        selectedIndex = min(max(0, index), candidates.count - 1)
+    }
+
     public func previousPage() {
         guard !candidates.isEmpty else { return }
         let targetPage = max(0, currentPage - 1)
