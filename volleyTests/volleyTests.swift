@@ -169,6 +169,7 @@ struct volleyTests {
         #expect(mapper.map("\"") == "”")
         #expect(mapper.map("'") == "‘")
         #expect(mapper.map("'") == "’")
+        #expect(mapper.map("`") == "·")
     }
 
     @Test func testUserFrequencyMemoryAndAutoLearnPhrase() throws {

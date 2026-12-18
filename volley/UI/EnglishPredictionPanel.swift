@@ -41,6 +41,8 @@ final class EnglishPredictionViewModel: ObservableObject {
 }
 
 private struct EnglishPredictionBarView: View {
+    private static let compactMeasureFont = NSFont.systemFont(ofSize: 13.5, weight: .semibold)
+
     @ObservedObject var model: EnglishPredictionViewModel
 
     var body: some View {
@@ -52,6 +54,11 @@ private struct EnglishPredictionBarView: View {
             }
         }
         .fixedSize()
+    }
+
+    private func measuredCompactWidth(for word: String, maxWidth: CGFloat) -> CGFloat {
+        let raw = (word as NSString).size(withAttributes: [.font: Self.compactMeasureFont]).width
+        return max(18, min(ceil(raw) + 3, maxWidth))
     }
 
     private func attributedPrediction(
@@ -79,18 +86,19 @@ private struct EnglishPredictionBarView: View {
         let visiblePredictions = Array(model.predictions.prefix(maxCols))
         let count = max(1, visiblePredictions.count)
         let perItemOverhead: CGFloat = 34 // index digit + horizontal padding + spacing
-        let tabBadgeOverhead: CGFloat = model.showTabAcceptBadge ? 34 : 0
-        let fixedChrome: CGFloat = 54 + tabBadgeOverhead
+        let tabBadgeOverhead: CGFloat = model.showTabAcceptBadge ? 38 : 0
+        let fixedChrome: CGFloat = 56 + tabBadgeOverhead
         let availableTextBudget = max(240, model.maxPanelWidth - fixedChrome - CGFloat(count) * perItemOverhead)
         let maxWordWidth = max(56, min(160, floor(availableTextBudget / CGFloat(count))))
 
         return HStack(spacing: 4) {
             ForEach(Array(visiblePredictions.enumerated()), id: \.offset) { idx, pred in
                 let isHighlighted = (idx == model.highlightedIndex)
+                let wordWidth = measuredCompactWidth(for: pred.word, maxWidth: maxWordWidth)
                 Button {
                     model.onSelectPredictionIndex?(idx)
                 } label: {
-                    HStack(alignment: .firstTextBaseline, spacing: 4) {
+                    HStack(alignment: .center, spacing: 5) {
                         Text("\(idx + 1)")
                             .font(.system(size: 11, weight: .medium).monospacedDigit())
                             .foregroundStyle(isHighlighted ? Color.white.opacity(0.85) : .secondary)
@@ -107,7 +115,8 @@ private struct EnglishPredictionBarView: View {
                         )
                         .lineLimit(1)
                         .truncationMode(.tail)
-                        .frame(maxWidth: maxWordWidth, alignment: .leading)
+                        .frame(width: wordWidth, alignment: .leading)
+                        .clipped()
 
                         if isHighlighted && model.showTabAcceptBadge {
                             Text("Tab")

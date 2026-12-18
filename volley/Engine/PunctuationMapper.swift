@@ -31,6 +31,7 @@ public nonisolated final class PunctuationMapper {
         case "^": return "……"
         case "_": return "——"
         case "$": return "¥"
+        case "`": return "·"
         case "\"":
             let result = openDoubleQuote ? "“" : "”"
             openDoubleQuote.toggle()
