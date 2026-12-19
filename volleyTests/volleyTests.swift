@@ -1186,5 +1186,16 @@ struct volleyTests {
         #expect(!TerminalAppDetector.isTerminalBundleIdentifier("com.tencent.xinWeChat"))
         #expect(!TerminalAppDetector.isTerminalBundleIdentifier(nil))
         #expect(!TerminalAppDetector.isTerminalBundleIdentifier(""))
+
+        // IDEs & code editors pass Tab through for indentation, Live Templates, and code completion
+        #expect(TerminalAppDetector.isTabPassthroughBundleIdentifier("com.jetbrains.intellij"))
+        #expect(TerminalAppDetector.isTabPassthroughBundleIdentifier("com.jetbrains.intellij.ce"))
+        #expect(TerminalAppDetector.isTabPassthroughBundleIdentifier("com.jetbrains.pycharm"))
+        #expect(TerminalAppDetector.isTabPassthroughBundleIdentifier("com.google.android.studio"))
+        #expect(TerminalAppDetector.isTabPassthroughBundleIdentifier("com.apple.dt.Xcode"))
+        #expect(TerminalAppDetector.isTabPassthroughBundleIdentifier("com.microsoft.VSCode"))
+        #expect(TerminalAppDetector.isTabPassthroughBundleIdentifier("com.todesktop.230313mzl4w4u92"))
+        #expect(!TerminalAppDetector.isTabPassthroughBundleIdentifier("com.apple.Safari"))
+        #expect(!TerminalAppDetector.isTabPassthroughBundleIdentifier("com.apple.Notes"))
     }
 }

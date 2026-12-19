@@ -2,9 +2,10 @@
 //  TerminalAppDetector.swift
 //  volley
 //
-//  Detects whether the currently active macOS application is a terminal or SSH client
-//  so Volley passes Tab straight through to shell completion (bash/zsh/fish/SSH Linux)
-//  while keeping 1–9 selection and the expanded developer lexicon panel available.
+//  Detects whether the currently active macOS application is a terminal, SSH client,
+//  IDE, or code editor so Volley passes Tab straight through to shell completion,
+//  IDE code completion, Live Templates, and indentation while keeping 1–9 selection
+//  and the expanded developer lexicon panel available.
 //
 
 import AppKit
@@ -47,6 +48,33 @@ public nonisolated final class TerminalAppDetector: @unchecked Sendable {
         "com.mitchellh.ghostty"
     ]
 
+    private static let ideExactBundleIDs: Set<String> = [
+        "com.apple.dt.xcode",
+        "com.todesktop.230313mzl4w4u92", // Cursor
+        "com.exafunction.windsurf",
+        "com.trae.app",
+        "com.panic.nova",
+        "com.barebones.bbedit",
+        "org.gnu.emacs",
+        "org.vim.macvim",
+        "com.qvacua.vimr"
+    ]
+
+    private static let ideBundleIDPrefixes: [String] = [
+        "com.jetbrains.",          // IntelliJ IDEA, PyCharm, WebStorm, GoLand, CLion, DataGrip, Rider, Fleet, etc.
+        "com.google.android.studio",
+        "com.apple.dt.xcode",
+        "com.microsoft.vscode",
+        "com.vscodium",
+        "com.codeium.windsurf",
+        "com.trae.",
+        "com.google.antigravity",
+        "dev.zed.zed",
+        "com.sublimetext",
+        "org.eclipse.",
+        "org.netbeans."
+    ]
+
     private let lock = NSLock()
     private var cachedFrontmostBundleID: String?
 
@@ -80,11 +108,38 @@ public nonisolated final class TerminalAppDetector: @unchecked Sendable {
         lock.lock()
         let cached = cachedFrontmostBundleID
         lock.unlock()
-        return cached
+        if let cached, !cached.isEmpty {
+            return cached
+        }
+        return NSWorkspace.shared.frontmostApplication?.bundleIdentifier
     }
 
     public func isFrontmostAppTerminal(clientBundleID: String? = nil) -> Bool {
-        Self.isTerminalBundleIdentifier(currentFrontmostBundleID(clientBundleID: clientBundleID))
+        if Self.isTerminalBundleIdentifier(clientBundleID) {
+            return true
+        }
+        lock.lock()
+        let cached = cachedFrontmostBundleID
+        lock.unlock()
+        if Self.isTerminalBundleIdentifier(cached) {
+            return true
+        }
+        return Self.isTerminalBundleIdentifier(NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
+    }
+
+    /// Returns `true` when the active app is a terminal, SSH client, IDE (e.g. IntelliJ IDEA),
+    /// or code editor where Tab should pass directly to the app for indentation / code completion.
+    public func shouldPassThroughTab(clientBundleID: String? = nil) -> Bool {
+        if Self.isTabPassthroughBundleIdentifier(clientBundleID) {
+            return true
+        }
+        lock.lock()
+        let cached = cachedFrontmostBundleID
+        lock.unlock()
+        if Self.isTabPassthroughBundleIdentifier(cached) {
+            return true
+        }
+        return Self.isTabPassthroughBundleIdentifier(NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
     }
 
     public static func isTerminalBundleIdentifier(_ bundleIdentifier: String?) -> Bool {
@@ -100,5 +155,24 @@ public nonisolated final class TerminalAppDetector: @unchecked Sendable {
             return true
         }
         return false
+    }
+
+    public static func isIDEOrCodeEditorBundleIdentifier(_ bundleIdentifier: String?) -> Bool {
+        guard let raw = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return false
+        }
+        let lower = raw.lowercased()
+        if ideExactBundleIDs.contains(lower) {
+            return true
+        }
+        for prefix in ideBundleIDPrefixes where lower.hasPrefix(prefix) {
+            return true
+        }
+        return false
+    }
+
+    public static func isTabPassthroughBundleIdentifier(_ bundleIdentifier: String?) -> Bool {
+        isTerminalBundleIdentifier(bundleIdentifier) || isIDEOrCodeEditorBundleIdentifier(bundleIdentifier)
     }
 }

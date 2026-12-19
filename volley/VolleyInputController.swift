@@ -49,6 +49,10 @@ final class VolleyInputController: IMKInputController {
     private var shiftPressedAlone: Bool = false
     private var shiftPressTimestamp: TimeInterval = 0
 
+    // HID-remapped Caps Lock (Right Control, keyCode 62) standalone-tap detection state
+    private var rightControlPressedAlone: Bool = false
+    private var rightControlPressTimestamp: TimeInterval = 0
+
     // Synchronous chord tracking: records the 1st key of a new syllable (already shown in markedText!)
     private var lastChordCandidateKey: Character? = nil
     private var lastChordCandidateTimestamp: TimeInterval = 0
@@ -515,14 +519,14 @@ final class VolleyInputController: IMKInputController {
         let hasCmdCtrlOpt = !modifiers.intersection([.command, .control, .option]).isEmpty
         let hasShift = modifiers.contains(.shift)
 
-        let isTerminalFrontmost = TerminalAppDetector.shared.isFrontmostAppTerminal()
+        let shouldPassThroughTab = TerminalAppDetector.shared.shouldPassThroughTab()
 
         // 1. Active AI continuation capsule interception
         if let suggestion = activeCompletionText, !suggestion.isEmpty {
             let acceptKeyCode = VolleySettings.shared.llmAcceptKey.keyCode
             if !hasCmdCtrlOpt && !hasShift && keyCode == acceptKeyCode {
-                // Never hijack Tab inside terminal apps (preserve shell / SSH completion)
-                if keyCode == 48 && isTerminalFrontmost {
+                // Never hijack Tab inside terminals or IDEs (preserve shell / IDE code completion & indent)
+                if keyCode == 48 && shouldPassThroughTab {
                     dismissAICompletion()
                     return false
                 }
@@ -586,8 +590,8 @@ final class VolleyInputController: IMKInputController {
         }
 
         switch keyCode {
-        case 48: // Tab -> pass through in terminal apps for Shell/Linux completion; commit elsewhere
-            if isTerminalFrontmost {
+        case 48: // Tab -> pass through in terminals/IDEs for shell/code completion & indent; commit elsewhere
+            if shouldPassThroughTab {
                 dismissEnglishPredictions(clearBuffer: true)
                 return false
             }
@@ -758,7 +762,7 @@ final class VolleyInputController: IMKInputController {
         }
 
         let cols = max(1, VolleySettings.shared.pageSize)
-        let isTerminal = TerminalAppDetector.shared.isFrontmostAppTerminal(clientBundleID: client.bundleIdentifier())
+        let passThroughTab = TerminalAppDetector.shared.shouldPassThroughTab(clientBundleID: client.bundleIdentifier())
         let cursorRect = currentCursorRect(for: client)
         EnglishPredictionPanelController.shared.update(
             typedPrefix: englishWordBuffer,
@@ -769,7 +773,7 @@ final class VolleyInputController: IMKInputController {
             highlightedIndex: highlightedEnglishIndex,
             isExpanded: isEnglishGridExpanded,
             activeTab: activeEnglishTab,
-            showTabAcceptBadge: !isTerminal,
+            showTabAcceptBadge: !passThroughTab,
             cursorRect: cursorRect,
             onSelectPredictionIndex: { [weak self] idx in
                 guard let self, let activeClient = self.client() else { return }
@@ -861,6 +865,7 @@ final class VolleyInputController: IMKInputController {
         SystemCapsLockSwitchManager.disableIfConfigured()
         CapsLockHIDRemapper.shared.onVolleyServerActivated()
         shiftPressedAlone = false
+        rightControlPressedAlone = false
         clearChordTracking()
         clearPendingSemicolonState()
         dismissAICompletion()
@@ -936,6 +941,7 @@ final class VolleyInputController: IMKInputController {
             session?.clear()
         }
         shiftPressedAlone = false
+        rightControlPressedAlone = false
         resetExpandedCandidateState()
         CandidatePanelController.shared.hide()
         CapsLockHIDRemapper.shared.onVolleyServerDeactivated()
@@ -978,6 +984,7 @@ final class VolleyInputController: IMKInputController {
 
     override func menu() -> NSMenu! {
         let menu = NSMenu(title: "Volley 速录")
+        menu.showsStateColumn = true
 
         let settingsItem = NSMenuItem(
             title: "偏好设置",
@@ -998,6 +1005,15 @@ final class VolleyInputController: IMKInputController {
         )
         modeItem.target = self
         menu.addItem(modeItem)
+
+        let aiItem = NSMenuItem(
+            title: "AI 续写",
+            action: #selector(toggleAICompletionMenuAction(_:)),
+            keyEquivalent: ""
+        )
+        aiItem.target = self
+        aiItem.state = VolleySettings.shared.enableAICompletion ? .on : .off
+        menu.addItem(aiItem)
 
         menu.addItem(.separator())
 
@@ -1039,6 +1055,22 @@ final class VolleyInputController: IMKInputController {
         toggleManualChineseEnglishMode(client: textClient)
     }
 
+    @objc private func toggleAICompletionMenuAction(_ sender: Any?) {
+        let settings = VolleySettings.shared
+        let newValue = !settings.enableAICompletion
+        settings.enableAICompletion = newValue
+        if newValue {
+            if let modelURL = settings.activeLLMModelURL {
+                LocalLLMServerManager.shared.warmUp(modelURL: modelURL)
+            } else {
+                SettingsWindowController.shared.show(selectedTab: 3)
+            }
+        } else {
+            dismissAICompletion()
+            LocalLLMServerManager.shared.stop()
+        }
+    }
+
     // MARK: - Event Handling
 
     override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
@@ -1055,6 +1087,7 @@ final class VolleyInputController: IMKInputController {
         }
 
         shiftPressedAlone = false
+        rightControlPressedAlone = false
 
         let settings = VolleySettings.shared
         let keyboardManager = KeyboardDeviceManager.shared
@@ -1147,16 +1180,6 @@ final class VolleyInputController: IMKInputController {
                 flushPendingLeadingSemicolon(session: session, client: textClient)
             }
             return false
-        }
-
-        // Handle Caps Lock remapped to F20 at the HID level (prevents Caps Lock LED & macOS blue indicator)
-        if event.keyCode == CapsLockHIDRemapper.remappedKeyCode,
-           CapsLockHIDRemapper.shared.isRemapActive,
-           settings.capsLockBehavior != .systemDefault {
-            if !event.isARepeat && assignedRole != .english {
-                toggleModeFromInterceptedCapsLock(client: textClient)
-            }
-            return true
         }
 
         let capsOn = event.modifierFlags.contains(.capsLock)
@@ -1267,6 +1290,31 @@ final class VolleyInputController: IMKInputController {
 
     private func handleFlagsChanged(_ event: NSEvent, client: IMKTextInput) -> Bool {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+
+        // Handle Caps Lock remapped to Right Control (keyCode 62) at the HID level.
+        // Using a modifier key's .flagsChanged ensures Apple Terminal.app and all macOS apps
+        // deliver the event cleanly to IMK without VT100 escape sequences, LED, or blue indicator.
+        if event.keyCode == CapsLockHIDRemapper.remappedKeyCode,
+           CapsLockHIDRemapper.shared.isRemapActive,
+           VolleySettings.shared.capsLockBehavior != .systemDefault {
+            shiftPressedAlone = false
+            if flags == [.control] {
+                rightControlPressedAlone = true
+                rightControlPressTimestamp = event.timestamp
+                return false
+            }
+            if flags.isEmpty && rightControlPressedAlone {
+                rightControlPressedAlone = false
+                if event.timestamp - rightControlPressTimestamp < 0.8 {
+                    toggleModeFromInterceptedCapsLock(client: client)
+                }
+                return false
+            }
+            rightControlPressedAlone = false
+            return false
+        }
+
+        rightControlPressedAlone = false
 
         if event.keyCode == 57 {
             shiftPressedAlone = false
@@ -1381,8 +1429,8 @@ final class VolleyInputController: IMKInputController {
             }
 
             switch keyCode {
-            case 48: // Tab -> pass through in terminal apps for Shell/Linux completion; commit elsewhere (IMK fallback)
-                if TerminalAppDetector.shared.isFrontmostAppTerminal(clientBundleID: client.bundleIdentifier()) {
+            case 48: // Tab -> pass through in terminals/IDEs for shell/code completion & indent; commit elsewhere (IMK fallback)
+                if TerminalAppDetector.shared.shouldPassThroughTab(clientBundleID: client.bundleIdentifier()) {
                     dismissEnglishPredictions(clearBuffer: true)
                     return false
                 }
@@ -1703,7 +1751,7 @@ final class VolleyInputController: IMKInputController {
             // Handle active AI completion suggestion before normal idle keys
             if let suggestion = activeCompletionText {
                 if !hasShift && keyCode == settings.llmAcceptKey.keyCode {
-                    if keyCode == 48 && TerminalAppDetector.shared.isFrontmostAppTerminal(clientBundleID: client.bundleIdentifier()) {
+                    if keyCode == 48 && TerminalAppDetector.shared.shouldPassThroughTab(clientBundleID: client.bundleIdentifier()) {
                         dismissAICompletion()
                         return false
                     }

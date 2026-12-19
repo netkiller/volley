@@ -2,16 +2,20 @@
 //  CapsLockHIDRemapper.swift
 //  volley
 //
-//  Remaps physical Caps Lock (HID usage 0x700000039) to F20 (0x70000006F) at the macOS HID
-//  driver level while Volley is the active input source and Caps Lock is configured for
-//  internal Chinese/English switching.
+//  Remaps physical Caps Lock (HID usage 0x700000039) to Right Control (0x7000000E4) at the
+//  macOS HID driver level while Volley is the active input source and Caps Lock is configured
+//  for internal Chinese/English switching.
 //
-//  Because the remapping occurs inside IOHIDEventSystem before hardware Caps Lock activates:
-//  1. The keyboard Caps Lock / 中/英 LED never lights up.
-//  2. macOS's floating blue upward-arrow Caps Lock indicator never appears.
-//  3. Works reliably without requiring Accessibility or Input Monitoring permissions.
-//  4. Automatically restores the user's original UserKeyMapping when switching to another
-//     input source, entering secure password input, choosing "systemDefault", or quitting Volley.
+//  Why Right Control (kVK_RightControl = 62) instead of a function key (e.g. F20):
+//  1. Apple Terminal.app and some custom views intercept F1..F20 before InputMethodKit and
+//     translate them into VT100 escape sequences; modifier .flagsChanged events are always
+//     delivered cleanly to IMKInputController without any terminal escape sequences or beeps.
+//  2. MacBook built-in keyboards have no physical Right Control key, and standalone-tap
+//     detection preserves Right Control + key shortcuts on external keyboards.
+//  3. Because the remapping occurs inside IOHIDEventSystem before hardware Caps Lock activates,
+//     the Caps Lock / 中/英 LED never lights up and macOS's floating blue ⇪ indicator never appears.
+//  4. Works reliably without Accessibility or Input Monitoring permissions and automatically
+//     restores the user's original UserKeyMapping when inactive or exiting.
 //
 
 import AppKit
@@ -25,10 +29,12 @@ final class CapsLockHIDRemapper {
 
     /// HID Usage Page 0x07 (Keyboard/Keypad) | Usage 0x39 (Caps Lock)
     nonisolated static let capsLockHIDUsage: UInt64 = 0x700000039
-    /// HID Usage Page 0x07 (Keyboard/Keypad) | Usage 0x6F (F20 — unused on Apple keyboards)
-    nonisolated static let remappedHIDUsage: UInt64 = 0x70000006F
-    /// macOS virtual key code for F20 (kVK_F20 = 0x5A = 90)
-    nonisolated static let remappedKeyCode: UInt16 = UInt16(kVK_F20)
+    /// HID Usage Page 0x07 (Keyboard/Keypad) | Usage 0xE4 (Right Control — modifier, safe in Terminal.app)
+    nonisolated static let remappedHIDUsage: UInt64 = 0x7000000E4
+    /// Legacy F20 target from an earlier build, stripped automatically if found stale in UserKeyMapping
+    nonisolated private static let legacyF20HIDUsage: UInt64 = 0x70000006F
+    /// macOS virtual key code for Right Control (kVK_RightControl = 0x3E = 62)
+    nonisolated static let remappedKeyCode: UInt16 = UInt16(kVK_RightControl)
 
     private static let volleyBundleID = "cn.netkiller.inputmethod.volley"
     nonisolated private static let logger = Logger(subsystem: "cn.netkiller.inputmethod.volley", category: "CapsLockRemap")
@@ -70,9 +76,11 @@ final class CapsLockHIDRemapper {
 
                 if !captured {
                     let current = Self.readCurrentMappings()
-                    // Strip any stale Volley CapsLock->F20 mapping left behind by an abnormal exit
+                    // Strip any stale Volley CapsLock mapping left behind by an abnormal exit or earlier build
                     let cleaned = current.filter {
-                        !($0.src == CapsLockHIDRemapper.capsLockHIDUsage && $0.dst == CapsLockHIDRemapper.remappedHIDUsage)
+                        !($0.src == CapsLockHIDRemapper.capsLockHIDUsage
+                          && ($0.dst == CapsLockHIDRemapper.remappedHIDUsage
+                              || $0.dst == CapsLockHIDRemapper.legacyF20HIDUsage))
                     }
                     userCustom = cleaned.contains(where: { $0.src == CapsLockHIDRemapper.capsLockHIDUsage })
                     baseline = cleaned
@@ -100,7 +108,7 @@ final class CapsLockHIDRemapper {
                 self.isRemapActive = true
                 self.stateLock.unlock()
                 if Self.applyMappings(target) {
-                    CapsLockHIDRemapper.logger.info("Activated HID Caps Lock -> F20 remap")
+                    CapsLockHIDRemapper.logger.info("Activated HID Caps Lock -> Right Control remap")
                 } else {
                     self.stateLock.lock()
                     self.isRemapActive = false
