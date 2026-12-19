@@ -19,6 +19,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         _ = VolleyEngineProvider.shared
         // Automatically disable macOS's "Use Caps Lock to switch to ABC" if configured
         SystemCapsLockSwitchManager.disableIfConfigured()
+        // Remap Caps Lock -> F20 at HID level while Volley is active so hardware Caps Lock LED
+        // and macOS's floating blue Caps Lock indicator never trigger
+        CapsLockHIDRemapper.shared.start()
         // Start multi-keyboard HID discovery and per-device keystroke tracking
         KeyboardDeviceManager.shared.start()
         // Activate global macro event tap (when Accessibility is granted)
@@ -28,6 +31,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         signal(SIGTERM, SIG_IGN)
         let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
         source.setEventHandler {
+            CapsLockHIDRemapper.shared.restoreSynchronously()
             LocalLLMServerManager.shared.stop()
             NSApp.terminate(nil)
         }
@@ -41,6 +45,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         CandidatePanelController.shared.hide()
         CompletionPanelController.shared.hide()
         EnglishPredictionPanelController.shared.hide()
+        CapsLockHIDRemapper.shared.restoreSynchronously()
         KeyboardDeviceManager.shared.stop()
         MacroExecutionManager.shared.stop()
         MorseKeyerManager.shared.reset()

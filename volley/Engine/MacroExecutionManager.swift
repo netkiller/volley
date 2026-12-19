@@ -268,9 +268,28 @@ final class MacroExecutionManager: ObservableObject {
         // swallow keyDown at the HID tap level so system keys never leak to macOS.
         let isInPreferencesWindow = SettingsWindowController.shared.isWindowKey
 
-        // Intercept Caps Lock (⇪, keyCode 57) before macOS keeps hardware Caps Lock ON,
-        // preventing macOS's floating blue upward-arrow Caps Lock indicator while still
-        // letting ⇪ toggle Volley's internal Chinese/English mode cleanly.
+        // Intercept HID-remapped Caps Lock (F20, keyCode 90) when CGEventTap is active so it toggles
+        // Volley mode cleanly and never leaks F20 to any app (including Terminal/Finder/Desktop).
+        if type == .keyDown,
+           keyCode == CapsLockHIDRemapper.remappedKeyCode,
+           CapsLockHIDRemapper.shared.isRemapActive,
+           !(isInPreferencesWindow && SettingsWindowController.shared.shouldSwallowEventsForScan),
+           VolleySettings.shared.capsLockBehavior != .systemDefault {
+            let mods = Self.nsModifiers(from: event.flags)
+            if mods.intersection([.command, .control, .option]).isEmpty {
+                swallowedKeyCodes.insert(rawKeyCode)
+                swallowedKeyCodes.insert(keyCode)
+                let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+                if !isRepeat, let capsHandler = activeCapsLockInterceptHandler {
+                    DispatchQueue.main.async {
+                        capsHandler()
+                    }
+                }
+                return nil
+            }
+        }
+
+        // Fallback: intercept native Caps Lock (⇪, keyCode 57) if HID remap is not active for a device.
         if type == .flagsChanged,
            keyCode == UInt16(kVK_CapsLock),
            !(isInPreferencesWindow && SettingsWindowController.shared.shouldSwallowEventsForScan),

@@ -426,6 +426,7 @@ final class KeyboardDeviceManager: ObservableObject {
         stateLock.unlock()
 
         refreshConnectedKeyboards()
+        CapsLockHIDRemapper.shared.reapplyIfActive()
     }
 
     private func handleHIDDeviceRemoved(_ device: IOHIDDevice) {

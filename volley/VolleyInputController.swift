@@ -41,8 +41,9 @@ final class VolleyInputController: IMKInputController {
     /// When true, manual English mode emits uppercase letters (for Caps Lock "大写英文" mode without hardware Caps Lock).
     private static var manualEnglishUppercase: Bool = false
 
-    // Tracks last observed Caps Lock (.capsLock) state
+    // Tracks last observed Caps Lock (.capsLock) state & synthetic-OFF suppression for fallback reset
     private var lastCapsLockOn: Bool = false
+    private var suppressFallbackCapsOffUntilNs: UInt64 = 0
 
     // Optional Shift-tap detection state
     private var shiftPressedAlone: Bool = false
@@ -858,6 +859,7 @@ final class VolleyInputController: IMKInputController {
         super.activateServer(sender)
         _ = TerminalAppDetector.shared
         SystemCapsLockSwitchManager.disableIfConfigured()
+        CapsLockHIDRemapper.shared.onVolleyServerActivated()
         shiftPressedAlone = false
         clearChordTracking()
         clearPendingSemicolonState()
@@ -936,6 +938,7 @@ final class VolleyInputController: IMKInputController {
         shiftPressedAlone = false
         resetExpandedCandidateState()
         CandidatePanelController.shared.hide()
+        CapsLockHIDRemapper.shared.onVolleyServerDeactivated()
         super.deactivateServer(sender)
     }
 
@@ -1146,6 +1149,16 @@ final class VolleyInputController: IMKInputController {
             return false
         }
 
+        // Handle Caps Lock remapped to F20 at the HID level (prevents Caps Lock LED & macOS blue indicator)
+        if event.keyCode == CapsLockHIDRemapper.remappedKeyCode,
+           CapsLockHIDRemapper.shared.isRemapActive,
+           settings.capsLockBehavior != .systemDefault {
+            if !event.isARepeat && assignedRole != .english {
+                toggleModeFromInterceptedCapsLock(client: textClient)
+            }
+            return true
+        }
+
         let capsOn = event.modifierFlags.contains(.capsLock)
         lastCapsLockOn = capsOn
 
@@ -1258,6 +1271,24 @@ final class VolleyInputController: IMKInputController {
         if event.keyCode == 57 {
             shiftPressedAlone = false
             let capsOn = flags.contains(.capsLock)
+            let now = DispatchTime.now().uptimeNanoseconds
+
+            // Defense-in-depth fallback: if a native Caps Lock event reaches IMK when HID remapping
+            // wasn't active yet, immediately clear hardware Caps Lock (LED OFF) and toggle Volley internally.
+            if VolleySettings.shared.capsLockBehavior != .systemDefault {
+                if capsOn {
+                    lastCapsLockOn = false
+                    suppressFallbackCapsOffUntilNs = now &+ 450_000_000
+                    if MacroExecutionManager.setSystemCapsLockState(false) {
+                        toggleModeFromInterceptedCapsLock(client: client)
+                        return false
+                    }
+                } else if now <= suppressFallbackCapsOffUntilNs {
+                    lastCapsLockOn = false
+                    return false
+                }
+            }
+
             if capsOn != lastCapsLockOn {
                 lastCapsLockOn = capsOn
                 if capsOn {
