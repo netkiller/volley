@@ -50,13 +50,24 @@ public nonisolated final class CandidateEngine: @unchecked Sendable {
         self.domainIndex = domainIndex
     }
 
+    @discardableResult
     public func recordCommit(
         pinyin: String,
         word: String,
+        promoteToTop: Bool = false,
         timestamp: TimeInterval = Date().timeIntervalSince1970
-    ) {
-        guard let userDatabase, !pinyin.isEmpty, !word.isEmpty else { return }
-        userDatabase.recordSelection(pinyin: pinyin, word: word, timestamp: timestamp)
+    ) -> UserLexiconUndoToken? {
+        guard let userDatabase, !pinyin.isEmpty, !word.isEmpty else { return nil }
+        return userDatabase.recordSelection(
+            pinyin: pinyin,
+            word: word,
+            promoteToTop: promoteToTop,
+            timestamp: timestamp
+        )
+    }
+
+    public func revertCommit(_ token: UserLexiconUndoToken) {
+        userDatabase?.revertSelection(token)
     }
 
     /// Generate ordered candidates for a raw sequential Shuangpin keystream.

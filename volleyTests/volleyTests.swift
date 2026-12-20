@@ -195,6 +195,31 @@ struct volleyTests {
         #expect(session.candidates.first?.text == "拟好")
         session.clear()
 
+        // Even if the default #1 ("借口") was committed many times before, explicitly picking #2 ("接口")
+        // must immediately promote "接口" to #1 on the very next lookup.
+        for _ in 0..<11 {
+            userDB.recordSelection(pinyin: "jie kou", word: "借口", promoteToTop: false)
+        }
+        // Microsoft Shuangpin: jie = jx, kou = kb
+        for ch in "jxkb" { session.appendKey(ch) }
+        #expect(session.candidates.first?.text == "借口")
+        let jiekouIdx = try #require(session.candidates.firstIndex(where: { $0.text == "接口" }))
+        #expect(jiekouIdx > 0)
+        let pickedJiekou = session.commitCandidate(atIndex: jiekouIdx)
+        #expect(pickedJiekou?.committedText == "接口")
+
+        for ch in "jxkb" { session.appendKey(ch) }
+        #expect(session.candidates.first?.text == "接口")
+
+        // Accidental Space commit followed by immediate Backspace deletion should revert the frequency bump
+        let accidental = session.commitHighlightedCandidate()
+        #expect(accidental.committedText == "接口")
+        let countAfterCommit = userDB.exactMatches(forPinyin: "jie kou").first(where: { $0.word == "接口" })?.useCount
+        session.handleIdleBackspace()
+        session.handleIdleBackspace()
+        let countAfterUndo = userDB.exactMatches(forPinyin: "jie kou").first(where: { $0.word == "接口" })?.useCount
+        #expect(countAfterCommit != nil && countAfterUndo == countAfterCommit! - 1)
+
         // Clearing user memory restores default ranking
         userDB.clearAll()
         #expect(userDB.totalEntryCount() == 0)

@@ -31,6 +31,8 @@ public nonisolated final class InputSession {
 
     private var accumulatedPinyins: [String] = []
     private var accumulatedWords: [String] = []
+    private var accumulatedUndoTokens: [UserLexiconUndoToken] = []
+    private var lastCommitUndoState: (tokens: [UserLexiconUndoToken], remainingChars: Int, timestamp: TimeInterval)? = nil
 
     public init(
         engine: CandidateEngine,
@@ -107,6 +109,7 @@ public nonisolated final class InputSession {
 
     public func appendKey(_ key: Character) {
         guard rawBuffer.count < maxBufferLength else { return }
+        lastCommitUndoState = nil
         tokens.append(InputToken(rawKeys: String(key).lowercased(), isChord: false))
         recompute()
     }
@@ -114,6 +117,7 @@ public nonisolated final class InputSession {
     /// Append a simultaneous 2-key chord (并击).
     public func appendChord(_ first: Character, _ second: Character, prioritizeByFrequency: Bool = true) {
         guard rawBuffer.count + 2 <= maxBufferLength else { return }
+        lastCommitUndoState = nil
         let pair = String([Character(first.lowercased()), Character(second.lowercased())])
         tokens.append(
             InputToken(
@@ -164,6 +168,31 @@ public nonisolated final class InputSession {
         selectedIndex = 0
         accumulatedPinyins.removeAll()
         accumulatedWords.removeAll()
+        accumulatedUndoTokens.removeAll()
+    }
+
+    /// Called when the user presses Backspace while idle (not composing).
+    /// If the user deletes all characters of the just-committed word within 5 seconds,
+    /// reverts its frequency record so accidental Space commits do not inflate wrong candidates.
+    public func handleIdleBackspace(now: TimeInterval = Date().timeIntervalSince1970) {
+        guard var state = lastCommitUndoState else { return }
+        if (now - state.timestamp) > 5.0 {
+            lastCommitUndoState = nil
+            return
+        }
+        state.remainingChars -= 1
+        if state.remainingChars <= 0 {
+            for token in state.tokens.reversed() {
+                engine.revertCommit(token)
+            }
+            lastCommitUndoState = nil
+        } else {
+            lastCommitUndoState = state
+        }
+    }
+
+    public func clearLastCommitUndoState() {
+        lastCommitUndoState = nil
     }
 
     public func moveSelectionLeft() {
@@ -239,9 +268,16 @@ public nonisolated final class InputSession {
         let candidate = candidates[index]
         let totalLen = rawBuffer.count
         let consume = min(candidate.consumedKeyCount, totalLen)
+        let promoteToTop = (index > 0)
 
         if enableUserLearning, !candidate.pinyin.isEmpty {
-            engine.recordCommit(pinyin: candidate.pinyin, word: candidate.text)
+            if let token = engine.recordCommit(
+                pinyin: candidate.pinyin,
+                word: candidate.text,
+                promoteToTop: promoteToTop
+            ) {
+                accumulatedUndoTokens.append(token)
+            }
             accumulatedPinyins.append(candidate.pinyin)
             accumulatedWords.append(candidate.text)
         }
@@ -250,9 +286,22 @@ public nonisolated final class InputSession {
             if enableUserLearning, enableAutoLearnPhrase, accumulatedWords.count >= 2 {
                 let fullPinyin = accumulatedPinyins.joined(separator: " ")
                 let fullWord = accumulatedWords.joined()
-                engine.recordCommit(pinyin: fullPinyin, word: fullWord)
+                if let token = engine.recordCommit(pinyin: fullPinyin, word: fullWord) {
+                    accumulatedUndoTokens.append(token)
+                }
             }
+            let committedCharCount = accumulatedWords.joined().count
+            let undoTokens = accumulatedUndoTokens
             clear()
+            if !undoTokens.isEmpty, committedCharCount > 0 {
+                lastCommitUndoState = (
+                    tokens: undoTokens,
+                    remainingChars: committedCharCount,
+                    timestamp: Date().timeIntervalSince1970
+                )
+            } else {
+                lastCommitUndoState = nil
+            }
             return CommitResult(committedText: candidate.text, hasRemainingComposition: false)
         } else {
             dropLeadingKeys(consume)

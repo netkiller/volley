@@ -873,6 +873,7 @@ final class VolleyInputController: IMKInputController {
         completionContextBuffer.clear()
         lastCapsLockOn = NSEvent.modifierFlags.contains(.capsLock)
         resetExpandedCandidateState()
+        session?.clearLastCommitUndoState()
         CandidatePanelController.shared.hide()
 
         MacroExecutionManager.shared.activeIMKTextInserter = { [weak self] text in
@@ -943,6 +944,7 @@ final class VolleyInputController: IMKInputController {
         shiftPressedAlone = false
         rightControlPressedAlone = false
         resetExpandedCandidateState()
+        session?.clearLastCommitUndoState()
         CandidatePanelController.shared.hide()
         CapsLockHIDRemapper.shared.onVolleyServerDeactivated()
         super.deactivateServer(sender)
@@ -1768,11 +1770,13 @@ final class VolleyInputController: IMKInputController {
             // Any other key immediately cancels pending/visible AI suggestion
             dismissAICompletion()
 
-            // Track Backspace / Return in fallback context buffer
+            // Track Backspace / Return in fallback context buffer & undo accidental commits on Backspace
             if keyCode == 51 {
                 completionContextBuffer.deleteLastCharacter()
+                session.handleIdleBackspace()
                 return false
             }
+            session.clearLastCommitUndoState()
             if keyCode == 36 || keyCode == 76 {
                 completionContextBuffer.clear()
                 return false
