@@ -57,6 +57,7 @@ final class MacroExecutionManager: ObservableObject {
     private var runLoopSource: CFRunLoopSource? = nil
     private var permissionRetryTimer: Timer? = nil
     private var lastPermissionCheckTime: CFAbsoluteTime = 0
+    private var didLogAccessibilityInactive: Bool = false
 
     /// Optional callback registered by VolleyInputController to insert text into the active IMKTextInput client.
     var activeIMKTextInserter: ((String) -> Bool)? = nil
@@ -126,6 +127,7 @@ final class MacroExecutionManager: ObservableObject {
         }
 
         if trusted {
+            didLogAccessibilityInactive = false
             if eventTap == nil {
                 setupEventTap()
             } else if let tap = eventTap {
@@ -142,7 +144,10 @@ final class MacroExecutionManager: ObservableObject {
                 permissionRetryTimer = nil
             }
         } else {
-            Self.logger.warning("Accessibility (AXIsProcessTrusted) is FALSE — global macro CGEventTap inactive until granted")
+            if !didLogAccessibilityInactive {
+                didLogAccessibilityInactive = true
+                Self.logger.warning("Accessibility (AXIsProcessTrusted) is FALSE — global macro CGEventTap inactive until granted")
+            }
             teardownEventTap()
             schedulePermissionRetryTimerIfNeeded()
         }
@@ -150,12 +155,59 @@ final class MacroExecutionManager: ObservableObject {
 
     @discardableResult
     func requestAccessibilityPermission() -> Bool {
-        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-        let trusted = AXIsProcessTrustedWithOptions(options)
+        // Bring our Preferences window/app forward so macOS TCC treats this as an interactive
+        // foreground request (important for LSUIElement InputMethodKit apps).
+        NSApp.activate(ignoringOtherApps: true)
+
+        // 1. Standard Accessibility TCC prompt API (kTCCServiceAccessibility)
+        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: kCFBooleanTrue!] as CFDictionary
+        let axTrusted = AXIsProcessTrustedWithOptions(options)
+
+        // 2. Also probe AXUIElement and active .defaultTap CGEventTap so HIServices & WindowServer
+        //    register volley.app into System Settings -> Privacy & Security -> Accessibility
+        //    even when AXIsProcessTrustedWithOptions alone returns silently without adding an entry.
+        if !axTrusted {
+            var focusedApp: CFTypeRef?
+            _ = AXUIElementCopyAttributeValue(
+                AXUIElementCreateSystemWide(),
+                kAXFocusedApplicationAttribute as CFString,
+                &focusedApp
+            )
+
+            let mask = CGEventMask(1 << CGEventType.keyDown.rawValue)
+            for location in [CGEventTapLocation.cgSessionEventTap, CGEventTapLocation.cghidEventTap] {
+                if let probeTap = CGEvent.tapCreate(
+                    tap: location,
+                    place: .headInsertEventTap,
+                    options: .defaultTap,
+                    eventsOfInterest: mask,
+                    callback: { _, _, event, _ in Unmanaged.passUnretained(event) },
+                    userInfo: nil
+                ) {
+                    CFMachPortInvalidate(probeTap)
+                    break
+                }
+            }
+
+            _ = CGRequestPostEventAccess()
+        }
+
+        let trusted = axTrusted || AXIsProcessTrusted()
+
         DispatchQueue.main.async { [weak self] in
-            self?.hasAccessibilityPermission = trusted
+            guard let self else { return }
+            self.hasAccessibilityPermission = trusted
             if trusted {
-                self?.setupEventTap()
+                self.didLogAccessibilityInactive = false
+                self.permissionRetryTimer?.invalidate()
+                self.permissionRetryTimer = nil
+                self.setupEventTap()
+            } else {
+                // Wait briefly so tccd finishes writing the new Accessibility entry before System Settings reads it.
+                self.schedulePermissionRetryTimerIfNeeded()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                    self?.openAccessibilitySettings()
+                }
             }
         }
         return trusted

@@ -1868,17 +1868,17 @@ private struct SettingsRootView: View {
                         }
                         .controlSize(.small)
 
-                        Button("显示 App") {
-                            keyboardManager.revealAppInFinder()
+                        Button("复制路径") {
+                            uiState.copyToPasteboard(Bundle.main.bundlePath, label: " volley.app 路径")
                         }
                         .controlSize(.small)
-                        .help("在访达中定位 volley.app，可直接拖入「输入监控」列表")
+                        .help("复制 volley.app 路径，在「+」弹窗按 ⌘⇧G 粘贴即可定位")
                     }
                 }
 
                 if !keyboardManager.hasInputMonitoringPermission {
                     HStack(spacing: 8) {
-                        Text("若列表未自动出现 volley，可点「显示 App」将 volley.app 拖入「输入监控」；勾选后请重载输入法生效。")
+                        Text("若列表未自动出现 volley：点「复制路径」，在系统设置点「+」后按 ⌘⇧G 粘贴路径选中 volley.app 并开启开关，再点「重载输入法」。")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                         Spacer(minLength: 4)
@@ -1923,7 +1923,32 @@ private struct SettingsRootView: View {
                             macroManager.openAccessibilitySettings()
                         }
                         .controlSize(.small)
+
+                        Button("复制路径") {
+                            uiState.copyToPasteboard(Bundle.main.bundlePath, label: " volley.app 路径")
+                        }
+                        .controlSize(.small)
+                        .help("复制 volley.app 路径，在「+」弹窗按 ⌘⇧G 粘贴即可定位")
                     }
+                }
+
+                if !macroManager.hasAccessibilityPermission {
+                    HStack(spacing: 8) {
+                        Text("若列表未出现 volley 或重编译后未生效：先移除旧条目，点「复制路径」，在系统设置点「+」后按 ⌘⇧G 粘贴路径选中 volley.app 并开启开关，再点「重载输入法」。")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 4)
+                        Button("重载输入法") {
+                            keyboardManager.relaunchInputMethod()
+                        }
+                        .controlSize(.mini)
+                    }
+                }
+
+                if let toast = uiState.copiedToast, !toast.isEmpty {
+                    Text("\(toast)：\(Bundle.main.bundlePath)")
+                        .font(.caption2)
+                        .foregroundStyle(.green)
                 }
 
                 if let execStatus = macroManager.lastExecutionStatus, !execStatus.isEmpty {
