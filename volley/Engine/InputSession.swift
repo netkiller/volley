@@ -114,8 +114,14 @@ public nonisolated final class InputSession {
         recompute()
     }
 
-    /// Append a simultaneous 2-key chord (并击).
+    /// Append a simultaneous 2-key chord (并击). Only allowed in Shuangpin mode;
+    /// in Quanpin mode, keys are always appended sequentially.
     public func appendChord(_ first: Character, _ second: Character, prioritizeByFrequency: Bool = true) {
+        guard inputMode == .shuangpin else {
+            appendKey(first)
+            appendKey(second)
+            return
+        }
         guard rawBuffer.count + 2 <= maxBufferLength else { return }
         lastCommitUndoState = nil
         let pair = String([Character(first.lowercased()), Character(second.lowercased())])
@@ -130,10 +136,11 @@ public nonisolated final class InputSession {
     }
 
     /// Upgrades the just-appended single sequential key into a simultaneous 2-key chord token synchronously.
-    /// Returns true if upgraded; returns false if the last token was not a 1-key sequential token.
+    /// Returns true if upgraded; returns false if not in Shuangpin mode or the last token was not a 1-key sequential token.
     @discardableResult
     public func upgradeLastKeyToChord(_ second: Character, prioritizeByFrequency: Bool = true) -> Bool {
-        guard let last = tokens.last,
+        guard inputMode == .shuangpin,
+              let last = tokens.last,
               !last.isChord,
               last.rawKeys.count == 1,
               let first = last.rawKeys.first,

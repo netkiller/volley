@@ -147,6 +147,10 @@ private final class SettingsUIState: ObservableObject {
     func handleTestKeyDown(keyCode: UInt16, qwertyLabel: String) {
         pressedKeyCodes.insert(keyCode)
         pressedKeys.insert(qwertyLabel)
+        guard VolleySettings.shared.inputMode == .shuangpin else {
+            chordTestResult = .idle
+            return
+        }
         if pressedKeyCodes.count > maxSimultaneousInBurst {
             maxSimultaneousInBurst = pressedKeyCodes.count
         }
@@ -158,6 +162,13 @@ private final class SettingsUIState: ObservableObject {
     func handleTestKeyUp(keyCode: UInt16, qwertyLabel: String) {
         pressedKeyCodes.remove(keyCode)
         pressedKeys.remove(qwertyLabel)
+        guard VolleySettings.shared.inputMode == .shuangpin else {
+            if pressedKeyCodes.isEmpty {
+                maxSimultaneousInBurst = 0
+            }
+            chordTestResult = .idle
+            return
+        }
         if pressedKeyCodes.isEmpty {
             if maxSimultaneousInBurst == 1 {
                 chordTestResult = .notSupported
@@ -621,6 +632,11 @@ private struct SettingsRootView: View {
             keyboardManager.refreshPermissionAndDevices()
             macroManager.refreshPermissionAndTap()
         }
+        .onChange(of: settings.inputMode) { _, newMode in
+            if newMode != .shuangpin {
+                uiState.chordTestResult = .idle
+            }
+        }
         .onChange(of: uiState.selectedTab) { _, newTab in
             if newTab != 4 {
                 uiState.stopMacroScan()
@@ -649,18 +665,19 @@ private struct SettingsRootView: View {
             .padding(.top, 4)
 
             Form {
-                Section("并击输入（速录模式）") {
-                    Toggle("启用声韵并击（同时按下声母与韵母，一击成音）", isOn: $settings.enableChordInput)
-                        .disabled(settings.inputMode == .quanpin)
-                    Toggle("并击容错重排（韵母先按下时自动纠正声韵顺序）", isOn: $settings.enableChordAutoReorder)
-                        .disabled(settings.inputMode == .quanpin || !settings.enableChordInput)
-                    Picker("并击判定窗口", selection: $settings.chordWindowMs) {
-                        Text("40 ms（极速）").tag(40)
-                        Text("55 ms（推荐）").tag(55)
-                        Text("75 ms（宽松）").tag(75)
-                        Text("100 ms（超宽）").tag(100)
+                if settings.inputMode == .shuangpin {
+                    Section("并击输入（速录模式）") {
+                        Toggle("启用声韵并击（同时按下声母与韵母，一击成音）", isOn: $settings.enableChordInput)
+                        Toggle("并击容错重排（韵母先按下时自动纠正声韵顺序）", isOn: $settings.enableChordAutoReorder)
+                            .disabled(!settings.enableChordInput)
+                        Picker("并击判定窗口", selection: $settings.chordWindowMs) {
+                            Text("40 ms（极速）").tag(40)
+                            Text("55 ms（推荐）").tag(55)
+                            Text("75 ms（宽松）").tag(75)
+                            Text("100 ms（超宽）").tag(100)
+                        }
+                        .disabled(!settings.enableChordInput)
                     }
-                    .disabled(settings.inputMode == .quanpin || !settings.enableChordInput)
                 }
 
             Section("词频调整记忆") {
@@ -921,11 +938,7 @@ private struct SettingsRootView: View {
 
             Spacer(minLength: 4)
 
-            // Preserved NKRO / simultaneous chord detection banner
-            chordStatusBanner
-                .frame(maxWidth: .infinity)
-
-            Text("请同时按下两个字母键检查你的键盘是否支持并击")
+            Text("按下键盘字母键可实时点亮对应键位（全拼模式无需并击）")
                 .font(.system(size: 12.5, weight: .medium))
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: .center)

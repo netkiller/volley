@@ -30,7 +30,7 @@ final class VolleyInputController: IMKInputController {
             pageSize: settings.pageSize,
             enableUserLearning: settings.enableUserLearning,
             enableAutoLearnPhrase: settings.enableAutoLearnPhrase,
-            enableChordAutoReorder: settings.enableChordAutoReorder
+            enableChordAutoReorder: settings.inputMode == .shuangpin && settings.enableChordAutoReorder
         )
     }()
 
@@ -126,7 +126,11 @@ final class VolleyInputController: IMKInputController {
         session.pageSize = settings.pageSize
         session.enableUserLearning = settings.enableUserLearning
         session.enableAutoLearnPhrase = settings.enableAutoLearnPhrase
-        session.enableChordAutoReorder = settings.enableChordAutoReorder
+        session.enableChordAutoReorder = (settings.inputMode == .shuangpin) && settings.enableChordAutoReorder
+        if settings.inputMode != .shuangpin {
+            clearChordTracking()
+            clearPendingSemicolonState()
+        }
     }
 
     // MARK: - Chord Tracking Helpers
