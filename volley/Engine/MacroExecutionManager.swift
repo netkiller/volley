@@ -55,6 +55,8 @@ final class MacroExecutionManager: ObservableObject {
 
     private var eventTap: CFMachPort? = nil
     private var runLoopSource: CFRunLoopSource? = nil
+    private var permissionRetryTimer: Timer? = nil
+    private var lastPermissionCheckTime: CFAbsoluteTime = 0
 
     /// Optional callback registered by VolleyInputController to insert text into the active IMKTextInput client.
     var activeIMKTextInserter: ((String) -> Bool)? = nil
@@ -76,13 +78,46 @@ final class MacroExecutionManager: ObservableObject {
 
     func start() {
         refreshPermissionAndTap()
+        schedulePermissionRetryTimerIfNeeded()
     }
 
     func stop() {
+        permissionRetryTimer?.invalidate()
+        permissionRetryTimer = nil
         teardownEventTap()
     }
 
+    /// Lightweight throttled check called on IME activation so granting Accessibility activates CGEventTap immediately.
+    func refreshPermissionAndTapIfNeeded() {
+        guard !isEventTapActive else { return }
+        let now = CFAbsoluteTimeGetCurrent()
+        guard now - lastPermissionCheckTime >= 2.0 else { return }
+        lastPermissionCheckTime = now
+        refreshPermissionAndTap()
+    }
+
+    private func schedulePermissionRetryTimerIfNeeded() {
+        guard !isEventTapActive else {
+            permissionRetryTimer?.invalidate()
+            permissionRetryTimer = nil
+            return
+        }
+        guard permissionRetryTimer == nil else { return }
+        permissionRetryTimer = Timer.scheduledTimer(withTimeInterval: 4.0, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            if self.isEventTapActive {
+                self.permissionRetryTimer?.invalidate()
+                self.permissionRetryTimer = nil
+                return
+            }
+            if AXIsProcessTrusted() {
+                self.refreshPermissionAndTap()
+            }
+        }
+    }
+
     func refreshPermissionAndTap() {
+        lastPermissionCheckTime = CFAbsoluteTimeGetCurrent()
         let trusted = AXIsProcessTrusted()
         DispatchQueue.main.async { [weak self] in
             if self?.hasAccessibilityPermission != trusted {
@@ -102,8 +137,14 @@ final class MacroExecutionManager: ObservableObject {
                     }
                 }
             }
+            if isEventTapActive {
+                permissionRetryTimer?.invalidate()
+                permissionRetryTimer = nil
+            }
         } else {
+            Self.logger.warning("Accessibility (AXIsProcessTrusted) is FALSE — global macro CGEventTap inactive until granted")
             teardownEventTap()
+            schedulePermissionRetryTimerIfNeeded()
         }
     }
 

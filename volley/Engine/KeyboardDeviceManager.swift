@@ -124,6 +124,7 @@ final class KeyboardDeviceManager: ObservableObject {
     private var hidRunLoop: CFRunLoop? = nil
     private var hidManager: IOHIDManager? = nil
     private var isStarted: Bool = false
+    private var permissionRetryTimer: Timer? = nil
 
     private init() {
         hasInputMonitoringPermission = Self.checkInputMonitoringPermission()
@@ -138,20 +139,46 @@ final class KeyboardDeviceManager: ObservableObject {
 
     @discardableResult
     func requestInputMonitoringPermission() -> Bool {
-        // CGRequestListenEventAccess registers Volley into macOS System Settings -> Input Monitoring
-        // and triggers the system authorization prompt (matching Accessibility's AXIsProcessTrustedWithOptions).
+        // 1. Standard TCC request APIs for kTCCServiceListenEvent (Input Monitoring)
         let cgGranted = CGRequestListenEventAccess()
         let hidGranted = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)
-        let granted = cgGranted || hidGranted || Self.checkInputMonitoringPermission()
-        if !granted {
-            openInputMonitoringSettings()
-        }
-        DispatchQueue.main.async { [weak self] in
-            self?.hasInputMonitoringPermission = Self.checkInputMonitoringPermission()
-            if self?.hasInputMonitoringPermission == true {
-                self?.restartHIDMonitor()
+
+        // 2. Also probe a passive .listenOnly CGEventTap so WindowServer registers volley.app
+        //    into System Settings -> Privacy & Security -> Input Monitoring even when
+        //    CGRequestListenEventAccess() alone returns immediately without prompting.
+        if !cgGranted && !hidGranted {
+            let mask = CGEventMask(1 << CGEventType.keyDown.rawValue)
+            if let probeTap = CGEvent.tapCreate(
+                tap: .cghidEventTap,
+                place: .headInsertEventTap,
+                options: .listenOnly,
+                eventsOfInterest: mask,
+                callback: { _, _, event, _ in Unmanaged.passUnretained(event) },
+                userInfo: nil
+            ) {
+                CFMachPortInvalidate(probeTap)
             }
-            self?.refreshConnectedKeyboards()
+        }
+
+        let granted = cgGranted || hidGranted || Self.checkInputMonitoringPermission()
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let nowGranted = granted || Self.checkInputMonitoringPermission()
+            self.hasInputMonitoringPermission = nowGranted
+            if nowGranted {
+                self.stopPermissionRetryTimer()
+                self.restartHIDMonitor()
+            } else {
+                // Re-attempt IOHIDManagerOpen so IOKit also notifies tccd, then open System Settings
+                // after a brief delay so tccd finishes writing the entry before Settings reads it.
+                self.restartHIDMonitor()
+                self.schedulePermissionRetryTimerIfNeeded()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+                    self?.openInputMonitoringSettings()
+                }
+            }
+            self.refreshConnectedKeyboards()
         }
         return granted
     }
@@ -160,6 +187,41 @@ final class KeyboardDeviceManager: ObservableObject {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent") {
             NSWorkspace.shared.open(url)
         }
+    }
+
+    func revealAppInFinder() {
+        NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
+    }
+
+    /// Gracefully exits the IME process so macOS InputMethodKit relaunches it cleanly
+    /// (required by macOS for newly granted Input Monitoring TCC permissions to take effect).
+    func relaunchInputMethod() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            NSApp.terminate(nil)
+        }
+    }
+
+    private func schedulePermissionRetryTimerIfNeeded() {
+        guard !hasInputMonitoringPermission else {
+            stopPermissionRetryTimer()
+            return
+        }
+        guard permissionRetryTimer == nil else { return }
+        permissionRetryTimer = Timer.scheduledTimer(withTimeInterval: 4.0, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            let permitted = Self.checkInputMonitoringPermission()
+            if permitted {
+                self.hasInputMonitoringPermission = true
+                self.stopPermissionRetryTimer()
+                self.restartHIDMonitor()
+                self.refreshConnectedKeyboards()
+            }
+        }
+    }
+
+    private func stopPermissionRetryTimer() {
+        permissionRetryTimer?.invalidate()
+        permissionRetryTimer = nil
     }
 
     // MARK: - Lifecycle
@@ -172,8 +234,14 @@ final class KeyboardDeviceManager: ObservableObject {
 
         let permitted = Self.checkInputMonitoringPermission()
         DispatchQueue.main.async { [weak self] in
-            if self?.hasInputMonitoringPermission != permitted {
-                self?.hasInputMonitoringPermission = permitted
+            guard let self else { return }
+            if self.hasInputMonitoringPermission != permitted {
+                self.hasInputMonitoringPermission = permitted
+            }
+            if !permitted {
+                self.schedulePermissionRetryTimerIfNeeded()
+            } else {
+                self.stopPermissionRetryTimer()
             }
         }
 

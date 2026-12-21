@@ -19,6 +19,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         _ = VolleyEngineProvider.shared
         // Automatically disable macOS's "Use Caps Lock to switch to ABC" if configured
         SystemCapsLockSwitchManager.disableIfConfigured()
+        // Automatically disable macOS's "Automatically switch to a document's input source"
+        // so selecting Volley 速录 persists across all windows and newly launched apps
+        SystemPerDocumentInputManager.disablePerDocumentSwitchIfConfigured()
         // Remap Caps Lock -> F20 at HID level while Volley is active so hardware Caps Lock LED
         // and macOS's floating blue Caps Lock indicator never trigger
         CapsLockHIDRemapper.shared.start()

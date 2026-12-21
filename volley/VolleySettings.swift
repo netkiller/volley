@@ -494,6 +494,7 @@ final class VolleySettings: ObservableObject {
         static let showModeHUD = "volley.showModeHUD"
         static let enableEnglishPrediction = "volley.enableEnglishPrediction"
         static let autoDisableSystemCapsLockSwitch = "volley.autoDisableSystemCapsLockSwitch"
+        static let inheritInputSourceAcrossWindows = "volley.inheritInputSourceAcrossWindows"
         static let enableAICompletion = "volley.enableAICompletion"
         static let selectedLLMModelID = "volley.selectedLLMModelID"
         static let customLLMModelPath = "volley.customLLMModelPath"
@@ -565,6 +566,10 @@ final class VolleySettings: ObservableObject {
 
     @Published var autoDisableSystemCapsLockSwitch: Bool {
         didSet { defaults.set(autoDisableSystemCapsLockSwitch, forKey: Keys.autoDisableSystemCapsLockSwitch) }
+    }
+
+    @Published var inheritInputSourceAcrossWindows: Bool {
+        didSet { defaults.set(inheritInputSourceAcrossWindows, forKey: Keys.inheritInputSourceAcrossWindows) }
     }
 
     @Published var enableAICompletion: Bool {
@@ -716,6 +721,12 @@ final class VolleySettings: ObservableObject {
             self.autoDisableSystemCapsLockSwitch = true
         } else {
             self.autoDisableSystemCapsLockSwitch = defaults.bool(forKey: Keys.autoDisableSystemCapsLockSwitch)
+        }
+
+        if defaults.object(forKey: Keys.inheritInputSourceAcrossWindows) == nil {
+            self.inheritInputSourceAcrossWindows = true
+        } else {
+            self.inheritInputSourceAcrossWindows = defaults.bool(forKey: Keys.inheritInputSourceAcrossWindows)
         }
 
         if defaults.object(forKey: Keys.enableAICompletion) == nil {
@@ -1150,6 +1161,76 @@ enum SystemCapsLockSwitchManager {
         guard VolleySettings.shared.autoDisableSystemCapsLockSwitch else { return }
         if isSystemCapsLockSwitchEnabled {
             setSystemCapsLockSwitch(enabled: false)
+        }
+    }
+}
+
+/// Manages macOS `com.apple.HIToolbox` -> `AppleGlobalTextInputProperties` ->
+/// `TextInputGlobalPropertyPerContextInput` ("Automatically switch to a document's input source").
+/// When disabled (`0`), selecting Volley 速录 is inherited across all windows and newly launched apps.
+enum SystemPerDocumentInputManager {
+    private static let domain = "com.apple.HIToolbox" as CFString
+    private static let dictKey = "AppleGlobalTextInputProperties" as CFString
+    private static let perContextKey = "TextInputGlobalPropertyPerContextInput"
+
+    static var isPerDocumentInputEnabled: Bool {
+        CFPreferencesAppSynchronize(domain)
+        guard let raw = CFPreferencesCopyValue(
+            dictKey,
+            domain,
+            kCFPreferencesCurrentUser,
+            kCFPreferencesAnyHost
+        ) as? [String: Any],
+              let val = raw[perContextKey] as? NSNumber else {
+            return false
+        }
+        return val.intValue != 0
+    }
+
+    @discardableResult
+    static func setPerDocumentInput(enabled: Bool) -> Bool {
+        CFPreferencesAppSynchronize(domain)
+        var props = (CFPreferencesCopyValue(
+            dictKey,
+            domain,
+            kCFPreferencesCurrentUser,
+            kCFPreferencesAnyHost
+        ) as? [String: Any]) ?? [:]
+        props[perContextKey] = NSNumber(value: enabled ? 1 : 0)
+
+        CFPreferencesSetValue(
+            dictKey,
+            props as CFDictionary,
+            domain,
+            kCFPreferencesCurrentUser,
+            kCFPreferencesAnyHost
+        )
+        let synced = CFPreferencesSynchronize(
+            domain,
+            kCFPreferencesCurrentUser,
+            kCFPreferencesAnyHost
+        )
+
+        let center = DistributedNotificationCenter.default()
+        center.postNotificationName(
+            NSNotification.Name("AppleEnabledInputSourcesChangedNotification"),
+            object: nil,
+            userInfo: nil,
+            deliverImmediately: true
+        )
+        center.postNotificationName(
+            NSNotification.Name("com.apple.Carbon.TISNotifyEnabledKeyboardInputSourcesChanged"),
+            object: nil,
+            userInfo: nil,
+            deliverImmediately: true
+        )
+        return synced
+    }
+
+    static func disablePerDocumentSwitchIfConfigured() {
+        guard VolleySettings.shared.inheritInputSourceAcrossWindows else { return }
+        if isPerDocumentInputEnabled {
+            setPerDocumentInput(enabled: false)
         }
     }
 }

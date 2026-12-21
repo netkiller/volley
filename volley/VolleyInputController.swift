@@ -863,6 +863,8 @@ final class VolleyInputController: IMKInputController {
         super.activateServer(sender)
         _ = TerminalAppDetector.shared
         SystemCapsLockSwitchManager.disableIfConfigured()
+        SystemPerDocumentInputManager.disablePerDocumentSwitchIfConfigured()
+        MacroExecutionManager.shared.refreshPermissionAndTapIfNeeded()
         CapsLockHIDRemapper.shared.onVolleyServerActivated()
         shiftPressedAlone = false
         rightControlPressedAlone = false

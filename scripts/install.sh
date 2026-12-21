@@ -44,8 +44,9 @@ cp -R "$BUILT_APP" "$TARGET_APP"
 echo "==> Registering and enabling Volley Input Method..."
 swift "$ROOT_DIR/scripts/register_ime.swift" "$TARGET_APP"
 
-echo "==> Disabling macOS Caps Lock ABC switch so Caps Lock stays inside Volley..."
+echo "==> Disabling macOS Caps Lock ABC switch & per-document input switching so Volley stays active across windows..."
 defaults write -g TISRomanSwitchState -int 0 || true
+defaults write com.apple.HIToolbox AppleGlobalTextInputProperties -dict-add TextInputGlobalPropertyPerContextInput -int 0 || true
 
 echo "==> Refreshing macOS Input Menu icon cache..."
 killall TextInputMenuAgent 2>/dev/null || true

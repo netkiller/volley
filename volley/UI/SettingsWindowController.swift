@@ -25,6 +25,7 @@ private final class SettingsUIState: ObservableObject {
     @Published var showResetConfirm: Bool = false
     @Published var copiedToast: String? = nil
     @Published var systemCapsLockSwitchEnabled: Bool = false
+    @Published var systemPerDocumentInputEnabled: Bool = false
 
     // Live keyboard chord / NKRO test state (used in 双拼布局 & 拼音布局 tabs)
     @Published var pressedKeyCodes: Set<UInt16> = []
@@ -129,6 +130,7 @@ private final class SettingsUIState: ObservableObject {
             englishCustomWordCount = 0
         }
         systemCapsLockSwitchEnabled = SystemCapsLockSwitchManager.isSystemCapsLockSwitchEnabled
+        systemPerDocumentInputEnabled = SystemPerDocumentInputManager.isPerDocumentInputEnabled
     }
 
     func copyToPasteboard(_ value: String, label: String) {
@@ -711,22 +713,37 @@ private struct SettingsRootView: View {
                         }
                     }
 
+                Toggle("切换窗口或打开新软件时继承 Volley 输入法", isOn: $settings.inheritInputSourceAcrossWindows)
+                    .onChange(of: settings.inheritInputSourceAcrossWindows) { _, enabled in
+                        if enabled {
+                            SystemPerDocumentInputManager.setPerDocumentInput(enabled: false)
+                            uiState.systemPerDocumentInputEnabled = SystemPerDocumentInputManager.isPerDocumentInputEnabled
+                        }
+                    }
+
                 HStack(spacing: 8) {
                     Circle()
-                        .fill(uiState.systemCapsLockSwitchEnabled ? Color.orange : Color.green)
+                        .fill((uiState.systemCapsLockSwitchEnabled || uiState.systemPerDocumentInputEnabled) ? Color.orange : Color.green)
                         .frame(width: 7, height: 7)
                     Text(
-                        uiState.systemCapsLockSwitchEnabled
-                            ? "当前系统「⇪ 切换 ABC」处于开启状态，按 ⇪ 可能跳回苹果 ABC"
-                            : "系统「⇪ 切换 ABC」已关闭，按 ⇪ 直接使用 Volley 内置英文与单词预测"
+                        uiState.systemPerDocumentInputEnabled
+                            ? "系统「自动切换到文稿的输入法」处于开启状态，切换窗口可能被切回苹果 ABC"
+                            : (uiState.systemCapsLockSwitchEnabled
+                                ? "当前系统「⇪ 切换 ABC」处于开启状态，按 ⇪ 可能跳回苹果 ABC"
+                                : "已全局继承 Volley 输入法且关闭「⇪ 切换 ABC」，跨窗口切换不掉线")
                     )
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     Spacer(minLength: 4)
-                    if uiState.systemCapsLockSwitchEnabled {
+                    if uiState.systemCapsLockSwitchEnabled || uiState.systemPerDocumentInputEnabled {
                         Button("立即关闭") {
-                            SystemCapsLockSwitchManager.setSystemCapsLockSwitch(enabled: false)
-                            uiState.systemCapsLockSwitchEnabled = SystemCapsLockSwitchManager.isSystemCapsLockSwitchEnabled
+                            if uiState.systemCapsLockSwitchEnabled {
+                                SystemCapsLockSwitchManager.setSystemCapsLockSwitch(enabled: false)
+                            }
+                            if uiState.systemPerDocumentInputEnabled {
+                                SystemPerDocumentInputManager.setPerDocumentInput(enabled: false)
+                            }
+                            uiState.refreshLearnedCount()
                         }
                         .controlSize(.small)
                     }
@@ -1837,6 +1854,25 @@ private struct SettingsRootView: View {
                             keyboardManager.openInputMonitoringSettings()
                         }
                         .controlSize(.small)
+
+                        Button("显示 App") {
+                            keyboardManager.revealAppInFinder()
+                        }
+                        .controlSize(.small)
+                        .help("在访达中定位 volley.app，可直接拖入「输入监控」列表")
+                    }
+                }
+
+                if !keyboardManager.hasInputMonitoringPermission {
+                    HStack(spacing: 8) {
+                        Text("若列表未自动出现 volley，可点「显示 App」将 volley.app 拖入「输入监控」；勾选后请重载输入法生效。")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 4)
+                        Button("重载输入法") {
+                            keyboardManager.relaunchInputMethod()
+                        }
+                        .controlSize(.mini)
                     }
                 }
 

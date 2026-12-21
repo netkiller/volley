@@ -24,6 +24,8 @@
 	<true/>
 	<key>LSMinimumSystemVersion</key>
 	<string>$(MACOSX_DEPLOYMENT_TARGET)</string>
+	<key>NSInputMonitoringUsageDescription</key>
+	<string>Volley 速录需要「输入监控」权限以识别不同物理键盘（如内置键盘、外接机械键盘与宏键盘），实现多键盘独立输入与宏触发。</string>
 	<key>InputMethodConnectionName</key>
 	<string>cn.netkiller.inputmethod.volley_Connection</string>
 	<key>InputMethodServerControllerClass</key>
