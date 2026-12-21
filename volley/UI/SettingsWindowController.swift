@@ -730,10 +730,10 @@ private struct SettingsRootView: View {
                         }
                     }
 
-                Toggle("切换窗口或打开新软件时继承 Volley 输入法", isOn: $settings.inheritInputSourceAcrossWindows)
+                Toggle("将 Volley 速录设为默认输入法（打开新应用或切换窗口时自动保持 Volley）", isOn: $settings.inheritInputSourceAcrossWindows)
                     .onChange(of: settings.inheritInputSourceAcrossWindows) { _, enabled in
                         if enabled {
-                            SystemPerDocumentInputManager.setPerDocumentInput(enabled: false)
+                            DefaultInputSourceKeeper.shared.setVolleyAsDefaultNow()
                             uiState.systemPerDocumentInputEnabled = SystemPerDocumentInputManager.isPerDocumentInputEnabled
                         }
                     }
@@ -747,7 +747,7 @@ private struct SettingsRootView: View {
                             ? "系统「自动切换到文稿的输入法」处于开启状态，切换窗口可能被切回苹果 ABC"
                             : (uiState.systemCapsLockSwitchEnabled
                                 ? "当前系统「⇪ 切换 ABC」处于开启状态，按 ⇪ 可能跳回苹果 ABC"
-                                : "已全局继承 Volley 输入法且关闭「⇪ 切换 ABC」，跨窗口切换不掉线")
+                                : "已将 Volley 速录设为默认输入法且关闭「⇪ 切换 ABC」，打开新应用自动保持 Volley")
                     )
                     .font(.caption)
                     .foregroundStyle(.secondary)

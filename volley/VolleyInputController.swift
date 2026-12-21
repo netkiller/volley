@@ -868,6 +868,7 @@ final class VolleyInputController: IMKInputController {
         _ = TerminalAppDetector.shared
         SystemCapsLockSwitchManager.disableIfConfigured()
         SystemPerDocumentInputManager.disablePerDocumentSwitchIfConfigured()
+        DefaultInputSourceKeeper.shared.noteVolleyActivated()
         MacroExecutionManager.shared.refreshPermissionAndTapIfNeeded()
         CapsLockHIDRemapper.shared.onVolleyServerActivated()
         shiftPressedAlone = false

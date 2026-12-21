@@ -9,6 +9,7 @@ import AppKit
 import Carbon.HIToolbox
 import Combine
 import Foundation
+import os
 
 enum KeyboardInputRole: String, Codable, CaseIterable, Identifiable {
     case english
@@ -1232,5 +1233,307 @@ enum SystemPerDocumentInputManager {
         if isPerDocumentInputEnabled {
             setPerDocumentInput(enabled: false)
         }
+    }
+}
+
+/// Keeps Volley 速录 as the default input source whenever the user launches a new app
+/// or switches windows/apps (even when macOS tries to reset newly opened apps to ABC).
+/// Uses documented `NSWorkspace` notifications + Carbon `TISSelectInputSource` and strictly
+/// respects macOS Secure Input mode (password fields) and explicit switches to other IMEs.
+final class DefaultInputSourceKeeper {
+    static let shared = DefaultInputSourceKeeper()
+
+    static let volleyBundleID = "cn.netkiller.inputmethod.volley"
+    static let volleyModeID = "cn.netkiller.inputmethod.volley.shuangpin"
+
+    private static let logger = Logger(subsystem: "cn.netkiller.inputmethod.volley", category: "DefaultIME")
+
+    private static let excludedBundleIDs: Set<String> = [
+        "cn.netkiller.inputmethod.volley",
+        "com.apple.loginwindow",
+        "com.apple.SecurityAgent",
+        "com.apple.ScreenSaver.Engine",
+    ]
+
+    private var isStarted = false
+    private var userManuallySwitchedToOtherIME = false
+    private var lastAppTransitionTime: CFAbsoluteTime = 0
+    private var lastActivatedPID: pid_t = 0
+    private var recentlyLaunchedPIDs: [pid_t: CFAbsoluteTime] = [:]
+    private var restoreAttemptsForCurrentActivation = 0
+    private var lastSelfSelectTime: CFAbsoluteTime = 0
+    private var pendingChecks: [DispatchWorkItem] = []
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var tisObserver: NSObjectProtocol?
+
+    private init() {}
+
+    func start() {
+        guard !isStarted else { return }
+        isStarted = true
+
+        let wsCenter = NSWorkspace.shared.notificationCenter
+
+        let launchObs = wsCenter.addObserver(
+            forName: NSWorkspace.didLaunchApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let self,
+                  let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else {
+                return
+            }
+            self.handleApplicationLaunched(app)
+        }
+
+        let activateObs = wsCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let self,
+                  let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else {
+                return
+            }
+            self.handleApplicationActivated(app)
+        }
+
+        let sessionObs = wsCenter.addObserver(
+            forName: NSWorkspace.sessionDidBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.handleSessionBecameActive()
+        }
+
+        workspaceObservers = [launchObs, activateObs, sessionObs]
+
+        tisObserver = DistributedNotificationCenter.default().addObserver(
+            forName: NSNotification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handleInputSourceChanged()
+        }
+    }
+
+    func stop() {
+        guard isStarted else { return }
+        isStarted = false
+        cancelPendingChecks()
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        for obs in workspaceObservers {
+            wsCenter.removeObserver(obs)
+        }
+        workspaceObservers.removeAll()
+        if let tisObserver {
+            DistributedNotificationCenter.default().removeObserver(tisObserver)
+            self.tisObserver = nil
+        }
+    }
+
+    func noteVolleyActivated() {
+        userManuallySwitchedToOtherIME = false
+    }
+
+    func setVolleyAsDefaultNow() {
+        userManuallySwitchedToOtherIME = false
+        SystemPerDocumentInputManager.setPerDocumentInput(enabled: false)
+        _ = selectVolleyInputSource()
+    }
+
+    private func handleApplicationLaunched(_ app: NSRunningApplication) {
+        if let bid = app.bundleIdentifier, Self.excludedBundleIDs.contains(bid) {
+            return
+        }
+        let now = CFAbsoluteTimeGetCurrent()
+        pruneLaunchedPIDs(now: now)
+        recentlyLaunchedPIDs[app.processIdentifier] = now
+
+        guard VolleySettings.shared.inheritInputSourceAcrossWindows,
+              !userManuallySwitchedToOtherIME else {
+            return
+        }
+
+        if app.isActive {
+            beginRestoreWindow(for: app, isNewlyLaunched: true)
+        }
+    }
+
+    private func handleApplicationActivated(_ app: NSRunningApplication) {
+        if let bid = app.bundleIdentifier, Self.excludedBundleIDs.contains(bid) {
+            cancelPendingChecks()
+            return
+        }
+
+        let now = CFAbsoluteTimeGetCurrent()
+        pruneLaunchedPIDs(now: now)
+        let isNewlyLaunched = recentlyLaunchedPIDs[app.processIdentifier].map { (now - $0) < 12.0 } ?? false
+
+        guard VolleySettings.shared.inheritInputSourceAcrossWindows,
+              !userManuallySwitchedToOtherIME else {
+            return
+        }
+
+        beginRestoreWindow(for: app, isNewlyLaunched: isNewlyLaunched)
+    }
+
+    private func handleSessionBecameActive() {
+        guard VolleySettings.shared.inheritInputSourceAcrossWindows,
+              !userManuallySwitchedToOtherIME else {
+            return
+        }
+        if let front = NSWorkspace.shared.frontmostApplication {
+            beginRestoreWindow(for: front, isNewlyLaunched: false)
+        }
+    }
+
+    private func handleInputSourceChanged() {
+        guard let currentID = Self.currentInputSourceID() else { return }
+
+        if Self.isVolleyInputSourceID(currentID) {
+            userManuallySwitchedToOtherIME = false
+            return
+        }
+
+        let now = CFAbsoluteTimeGetCurrent()
+        // Ignore notifications caused immediately by our own TISSelectInputSource call
+        if now - lastSelfSelectTime < 0.35 {
+            return
+        }
+
+        // Never fight macOS Secure Input (password fields, sudo prompts, etc.)
+        if IsSecureEventInputEnabled() {
+            return
+        }
+
+        let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+        let inAppTransitionWindow = (now - lastAppTransitionTime) <= 2.2
+        let isRecentlyLaunchedFrontApp = recentlyLaunchedPIDs[frontPID].map { (now - $0) < 6.0 } ?? false
+
+        if inAppTransitionWindow || isRecentlyLaunchedFrontApp {
+            // macOS automatically switched a newly launched/activated app to ABC -> restore Volley
+            guard VolleySettings.shared.inheritInputSourceAcrossWindows,
+                  !userManuallySwitchedToOtherIME,
+                  restoreAttemptsForCurrentActivation < 3 else {
+                return
+            }
+            let targetPID = frontPID
+            let work = DispatchWorkItem { [weak self] in
+                self?.ensureVolleyIfNeeded(expectedFrontPID: targetPID, reason: "tis-auto-revert")
+            }
+            pendingChecks.append(work)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: work)
+            return
+        }
+
+        // Outside of an app launch/switch: if user explicitly picked another non-ASCII IME
+        // (e.g. Apple Shuangpin), pause auto-switching until they switch back to Volley.
+        if !Self.isSystemASCIIKeyboardLayoutID(currentID) {
+            userManuallySwitchedToOtherIME = true
+        }
+    }
+
+    private func beginRestoreWindow(for app: NSRunningApplication, isNewlyLaunched: Bool) {
+        cancelPendingChecks()
+        lastAppTransitionTime = CFAbsoluteTimeGetCurrent()
+        lastActivatedPID = app.processIdentifier
+        restoreAttemptsForCurrentActivation = 0
+
+        let targetPID = app.processIdentifier
+        // Check quickly after activation, and again after UI/text-view initialization for newly launched apps
+        let delays: [TimeInterval] = isNewlyLaunched ? [0.06, 0.35, 1.0, 2.0] : [0.06, 0.35]
+        for delay in delays {
+            let work = DispatchWorkItem { [weak self] in
+                self?.ensureVolleyIfNeeded(
+                    expectedFrontPID: targetPID,
+                    reason: isNewlyLaunched ? "app-launch" : "app-activate"
+                )
+            }
+            pendingChecks.append(work)
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        }
+    }
+
+    private func ensureVolleyIfNeeded(expectedFrontPID: pid_t, reason: String) {
+        guard VolleySettings.shared.inheritInputSourceAcrossWindows,
+              !userManuallySwitchedToOtherIME,
+              !IsSecureEventInputEnabled(),
+              restoreAttemptsForCurrentActivation < 3 else {
+            return
+        }
+
+        if expectedFrontPID != 0,
+           let front = NSWorkspace.shared.frontmostApplication,
+           front.processIdentifier != expectedFrontPID {
+            return
+        }
+
+        guard let currentID = Self.currentInputSourceID() else { return }
+        if Self.isVolleyInputSourceID(currentID) {
+            return
+        }
+
+        let now = CFAbsoluteTimeGetCurrent()
+        if now - lastSelfSelectTime < 0.15 {
+            return
+        }
+
+        restoreAttemptsForCurrentActivation += 1
+        if selectVolleyInputSource() {
+            Self.logger.info("Restored Volley as default input source (\(reason), previous=\(currentID, privacy: .public))")
+        }
+    }
+
+    @discardableResult
+    func selectVolleyInputSource() -> Bool {
+        guard !IsSecureEventInputEnabled() else { return false }
+
+        let filter = [kTISPropertyInputSourceID as String: Self.volleyModeID] as CFDictionary
+        var targetSource: TISInputSource?
+        if let list = TISCreateInputSourceList(filter, false)?.takeRetainedValue() as? [TISInputSource],
+           let first = list.first {
+            targetSource = first
+        } else if let allList = TISCreateInputSourceList(filter, true)?.takeRetainedValue() as? [TISInputSource],
+                  let first = allList.first {
+            TISEnableInputSource(first)
+            targetSource = first
+        }
+
+        guard let source = targetSource else {
+            return false
+        }
+
+        lastSelfSelectTime = CFAbsoluteTimeGetCurrent()
+        let status = TISSelectInputSource(source)
+        return status == noErr
+    }
+
+    private func cancelPendingChecks() {
+        for item in pendingChecks {
+            item.cancel()
+        }
+        pendingChecks.removeAll()
+    }
+
+    private func pruneLaunchedPIDs(now: CFAbsoluteTime) {
+        recentlyLaunchedPIDs = recentlyLaunchedPIDs.filter { now - $0.value < 20.0 }
+    }
+
+    static func currentInputSourceID() -> String? {
+        guard let source = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
+              let raw = TISGetInputSourceProperty(source, kTISPropertyInputSourceID) else {
+            return nil
+        }
+        return Unmanaged<CFString>.fromOpaque(raw).takeUnretainedValue() as String
+    }
+
+    static func isVolleyInputSourceID(_ id: String) -> Bool {
+        id == volleyModeID || id == volleyBundleID
+    }
+
+    static func isSystemASCIIKeyboardLayoutID(_ id: String) -> Bool {
+        id.hasPrefix("com.apple.keylayout.")
     }
 }

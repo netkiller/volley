@@ -43,6 +43,15 @@ if let listRef = TISCreateInputSourceList(filter, true)?.takeRetainedValue() as?
         } else {
             fputs("    Warning: TISEnableInputSource(\(id)) returned \(enableStatus)\n", stderr)
         }
+
+        if id == targetModeID {
+            let selectStatus = TISSelectInputSource(src)
+            if selectStatus == noErr {
+                print("    Selected as current input source: \(id)")
+            } else {
+                fputs("    Warning: TISSelectInputSource(\(id)) returned \(selectStatus)\n", stderr)
+            }
+        }
     }
 } else {
     fputs("Warning: No input sources found for bundle ID \(targetBundleID) yet. You may need to add it in System Settings -> Keyboard -> Input Sources.\n", stderr)
