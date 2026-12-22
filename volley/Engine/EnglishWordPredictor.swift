@@ -89,29 +89,116 @@ public nonisolated final class EnglishWordPredictor: @unchecked Sendable {
         self.init(wordListContent: content, userStorageURL: Self.defaultUserStorageURL)
     }
 
+    /// Words ending in `-s` that are NOT regular plurals of the truncated stem
+    /// (e.g. `does` != plural of `doe`, `news` != plural of `new`, `lens` != plural of `len`).
+    private static let nonPluralExceptions: Set<String> = [
+        "does", "goes", "news", "thanks", "always", "sometimes", "besides",
+        "towards", "forwards", "backwards", "upwards", "downwards", "afterwards",
+        "lens", "vegas", "trans", "evans", "philippines", "pants", "jeans",
+        "odds", "earnings", "savings", "clothes", "scissors", "glasses",
+        "premises", "series", "species", "ours", "yours", "theirs", "hers",
+        "its", "his", "this", "was", "has", "yes",
+    ]
+
     public init(wordListContent: String, userStorageURL: URL? = nil) {
-        var map: [String: [WordEntry]] = [:]
-        var wordSet = Set<String>()
-        var count = 0
+        var rawWords: [String] = []
+        var rawRankByWord: [String: Int] = [:]
         let lines = wordListContent.split(whereSeparator: \.isNewline)
-        map.reserveCapacity(600)
-        wordSet.reserveCapacity(16_000)
+        rawWords.reserveCapacity(16_000)
+        rawRankByWord.reserveCapacity(16_000)
 
         for raw in lines {
             let w = raw.trimmingCharacters(in: .whitespaces).lowercased()
             guard w.count >= 3 else { continue }
-            guard wordSet.insert(w).inserted else { continue }
+            guard rawRankByWord[w] == nil else { continue }
+            rawRankByWord[w] = rawWords.count
+            rawWords.append(w)
+        }
+
+        // Promote singular base forms directly ahead of higher-ranked plural inflections
+        // (e.g. "picture" #550 ahead of "pictures" #276, "service" ahead of "services",
+        // "category" ahead of "categories", "endpoint" ahead of "endpoints").
+        var effectiveRank = rawWords.indices.map { Double($0) }
+        for (idx, word) in rawWords.enumerated() {
+            guard let singular = Self.singularBaseForm(of: word, in: rawRankByWord),
+                  let singularIdx = rawRankByWord[singular],
+                  singularIdx > idx else {
+                continue
+            }
+            let promoted = Double(idx) - 0.5
+            if promoted < effectiveRank[singularIdx] {
+                effectiveRank[singularIdx] = promoted
+            }
+        }
+
+        let orderedIndices = rawWords.indices.sorted { lhs, rhs in
+            if effectiveRank[lhs] != effectiveRank[rhs] {
+                return effectiveRank[lhs] < effectiveRank[rhs]
+            }
+            return lhs < rhs
+        }
+
+        var map: [String: [WordEntry]] = [:]
+        map.reserveCapacity(600)
+        for (finalRank, origIdx) in orderedIndices.enumerated() {
+            let w = rawWords[origIdx]
             let key = String(w.prefix(2))
-            map[key, default: []].append(WordEntry(word: w, baseRank: count))
-            count += 1
+            map[key, default: []].append(WordEntry(word: w, baseRank: finalRank))
         }
 
         self.baseBuckets = map
-        self.baseWordSet = wordSet
-        self.totalWordCount = count
+        self.baseWordSet = Set(rawWords)
+        self.totalWordCount = rawWords.count
         self.storageURL = userStorageURL
 
         loadUserRecordsFromDisk()
+    }
+
+    /// Returns the singular base form of `word` if it is a regular English plural
+    /// whose singular form exists in `knownWords`.
+    private static func singularBaseForm(of word: String, in knownWords: [String: Int]) -> String? {
+        guard word.count >= 4, word.hasSuffix("s"), !nonPluralExceptions.contains(word) else {
+            return nil
+        }
+
+        // -ies -> -y (e.g. categories -> category, repositories -> repository)
+        if word.hasSuffix("ies"), word.count >= 5 {
+            let candidate = String(word.dropLast(3)) + "y"
+            if knownWords[candidate] != nil {
+                return candidate
+            }
+        }
+
+        // -ves -> -fe / -f (e.g. knives -> knife, leaves -> leaf)
+        if word.hasSuffix("ves"), word.count >= 5 {
+            let stem = String(word.dropLast(3))
+            if knownWords[stem + "fe"] != nil {
+                return stem + "fe"
+            }
+            if knownWords[stem + "f"] != nil {
+                return stem + "f"
+            }
+        }
+
+        // -shes / -ches / -xes / -zes / -sses / -oes -> drop -es (e.g. batches -> batch, boxes -> box)
+        if word.hasSuffix("shes") || word.hasSuffix("ches") || word.hasSuffix("xes")
+            || word.hasSuffix("zes") || word.hasSuffix("sses") || word.hasSuffix("oes") {
+            let candidate = String(word.dropLast(2))
+            if candidate.count >= 3, knownWords[candidate] != nil {
+                return candidate
+            }
+        }
+
+        // Regular -s -> drop -s (skip non-plural -ss, -us, -is, -os, -ics endings)
+        if !word.hasSuffix("ss") && !word.hasSuffix("us") && !word.hasSuffix("is")
+            && !word.hasSuffix("os") && !word.hasSuffix("ics") {
+            let candidate = String(word.dropLast(1))
+            if candidate.count >= 3, knownWords[candidate] != nil {
+                return candidate
+            }
+        }
+
+        return nil
     }
 
     // MARK: - Domain Lexicon Integration

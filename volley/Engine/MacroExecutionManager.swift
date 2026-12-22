@@ -30,6 +30,8 @@ final class MacroExecutionManager: ObservableObject {
     private static let logger = Logger(subsystem: "cn.netkiller.inputmethod.volley", category: "MacroExec")
     private static let syntheticEventMagic: Int64 = 0x564F_4C4C_4559_4D43 // "VOLLEYMC"
     private static let unicodePostQueue = DispatchQueue(label: "cn.netkiller.volley.macro.unicode", qos: .userInteractive)
+    private static let nxDeviceLeftControlMask: UInt64 = 0x0000_0001
+    private static let nxDeviceRightControlMask: UInt64 = 0x0000_2000
 
     @Published private(set) var hasAccessibilityPermission: Bool = false
     @Published private(set) var isEventTapActive: Bool = false
@@ -52,6 +54,11 @@ final class MacroExecutionManager: ObservableObject {
     /// floating blue upward-arrow Caps Lock indicator) without double-toggling on synthetic OFF events.
     private var lastInterceptedCapsLockUptimeNs: UInt64 = 0
     private var suppressCapsLockOffUntilNs: UInt64 = 0
+    /// True while HID-remapped Caps Lock (Right Control, keyCode 62) was swallowed on keyDown,
+    /// so overlapping keys (especially Space -> Control+Space!) have Right Control stripped cleanly.
+    private var swallowedRemappedCapsLockDown: Bool = false
+    /// Timestamp of the most recent physical keyboard event observed by the global HID tap.
+    private(set) var lastKeyboardActivityTime: CFAbsoluteTime = 0
 
     private var eventTap: CFMachPort? = nil
     private var runLoopSource: CFRunLoopSource? = nil
@@ -321,7 +328,77 @@ final class MacroExecutionManager: ObservableObject {
             return handleSystemDefinedTapEvent(event)
         }
 
+        if type == .keyDown || type == .flagsChanged {
+            lastKeyboardActivityTime = CFAbsoluteTimeGetCurrent()
+        }
+
         let rawKeyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
+        let isInPreferencesWindow = SettingsWindowController.shared.isWindowKey
+
+        // Intercept HID-remapped Caps Lock (Right Control, keyCode 62) BEFORE macOS WindowServer!
+        // Without this, pressing Caps Lock overlapping Space by even 1ms sends Control+Space to
+        // macOS Symbolic Hotkey #60 ("Select previous input source"), silently switching to ABC!
+        if CapsLockHIDRemapper.shared.isRemapActive,
+           VolleySettings.shared.capsLockBehavior != .systemDefault,
+           !(isInPreferencesWindow && SettingsWindowController.shared.shouldSwallowEventsForScan),
+           let capsHandler = activeCapsLockInterceptHandler {
+            let rawFlags = event.flags.rawValue
+            let rightCtrlDown = (rawFlags & Self.nxDeviceRightControlMask) != 0
+            let leftCtrlDown = (rawFlags & Self.nxDeviceLeftControlMask) != 0
+
+            if type == .flagsChanged && rawKeyCode == CapsLockHIDRemapper.remappedKeyCode {
+                let isFromMacroKeyboard: Bool
+                if !isInPreferencesWindow && VolleySettings.shared.hasAnyMacroKeyboard {
+                    let km = KeyboardDeviceManager.shared
+                    let connected = km.connectedKeyboards
+                    let connectedIDs = Set(connected.map(\.id))
+                    if let src = km.resolveKeyboardSource(forKeyCode: rawKeyCode, isRepeat: false) {
+                        isFromMacroKeyboard = VolleySettings.shared.keyboardRole(
+                            forDeviceID: src.deviceID,
+                            vendorID: src.vendorID,
+                            productID: src.productID,
+                            connectedIDs: connectedIDs
+                        ) == .macro
+                    } else {
+                        isFromMacroKeyboard = false
+                    }
+                } else {
+                    isFromMacroKeyboard = false
+                }
+
+                if !isFromMacroKeyboard {
+                    let otherMods = event.flags.intersection([.maskCommand, .maskAlternate, .maskShift])
+                    if rightCtrlDown && !leftCtrlDown && otherMods.isEmpty {
+                        let now = DispatchTime.now().uptimeNanoseconds
+                        if now >= lastInterceptedCapsLockUptimeNs,
+                           (now - lastInterceptedCapsLockUptimeNs) < 80_000_000 {
+                            swallowedRemappedCapsLockDown = true
+                            return nil
+                        }
+                        lastInterceptedCapsLockUptimeNs = now
+                        swallowedRemappedCapsLockDown = true
+                        DispatchQueue.main.async {
+                            capsHandler()
+                        }
+                        return nil
+                    } else if !rightCtrlDown && swallowedRemappedCapsLockDown {
+                        swallowedRemappedCapsLockDown = false
+                        return nil
+                    }
+                }
+            } else {
+                if !rightCtrlDown {
+                    swallowedRemappedCapsLockDown = false
+                } else if !leftCtrlDown && (swallowedRemappedCapsLockDown || rawKeyCode == UInt16(kVK_Space)) {
+                    // Strip Right Control bits so overlapping CapsLock+Space / CapsLock+letter
+                    // never triggers macOS Control+Space (ABC switch) or Ctrl+letter shortcuts!
+                    let cleaned = rawFlags & ~(CGEventFlags.maskControl.rawValue | Self.nxDeviceRightControlMask)
+                    event.flags = CGEventFlags(rawValue: cleaned)
+                }
+            }
+        } else {
+            swallowedRemappedCapsLockDown = false
+        }
         // macOS maps PC Scroll Lock (0x47 -> F14/107) and Pause (0x48 -> F15/113) to Brightness Down (145)
         // and Brightness Up (144) on many keyboard configs; normalize them so matching & swallowing work uniformly.
         let keyCode: UInt16
@@ -356,10 +433,6 @@ final class MacroExecutionManager: ObservableObject {
             }
             return Unmanaged.passUnretained(event)
         }
-
-        // While actively scanning a macro/Morse key (or within 600ms after HID scan completed) in Preferences,
-        // swallow keyDown at the HID tap level so system keys never leak to macOS.
-        let isInPreferencesWindow = SettingsWindowController.shared.isWindowKey
 
         // Fallback: intercept native Caps Lock (⇪, keyCode 57) if HID remap is not active for a device.
         if type == .flagsChanged,

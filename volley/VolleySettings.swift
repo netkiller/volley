@@ -494,8 +494,10 @@ final class VolleySettings: ObservableObject {
         static let pageSize = "volley.pageSize"
         static let showModeHUD = "volley.showModeHUD"
         static let enableEnglishPrediction = "volley.enableEnglishPrediction"
+        static let passThroughTabInIDEs = "volley.passThroughTabInIDEs"
         static let autoDisableSystemCapsLockSwitch = "volley.autoDisableSystemCapsLockSwitch"
         static let inheritInputSourceAcrossWindows = "volley.inheritInputSourceAcrossWindows"
+        static let preventAccidentalABCSwitch = "volley.preventAccidentalABCSwitch"
         static let enableAICompletion = "volley.enableAICompletion"
         static let selectedLLMModelID = "volley.selectedLLMModelID"
         static let customLLMModelPath = "volley.customLLMModelPath"
@@ -565,12 +567,22 @@ final class VolleySettings: ObservableObject {
         didSet { defaults.set(enableEnglishPrediction, forKey: Keys.enableEnglishPrediction) }
     }
 
+    /// When true, IDEs (IntelliJ IDEA, Xcode, VS Code, etc.) pass Tab straight through to the IDE
+    /// instead of accepting Volley's English word prediction / AI continuation. Terminals always pass Tab through.
+    @Published var passThroughTabInIDEs: Bool {
+        didSet { defaults.set(passThroughTabInIDEs, forKey: Keys.passThroughTabInIDEs) }
+    }
+
     @Published var autoDisableSystemCapsLockSwitch: Bool {
         didSet { defaults.set(autoDisableSystemCapsLockSwitch, forKey: Keys.autoDisableSystemCapsLockSwitch) }
     }
 
     @Published var inheritInputSourceAcrossWindows: Bool {
         didSet { defaults.set(inheritInputSourceAcrossWindows, forKey: Keys.inheritInputSourceAcrossWindows) }
+    }
+
+    @Published var preventAccidentalABCSwitch: Bool {
+        didSet { defaults.set(preventAccidentalABCSwitch, forKey: Keys.preventAccidentalABCSwitch) }
     }
 
     @Published var enableAICompletion: Bool {
@@ -718,6 +730,12 @@ final class VolleySettings: ObservableObject {
             self.enableEnglishPrediction = defaults.bool(forKey: Keys.enableEnglishPrediction)
         }
 
+        if defaults.object(forKey: Keys.passThroughTabInIDEs) == nil {
+            self.passThroughTabInIDEs = false
+        } else {
+            self.passThroughTabInIDEs = defaults.bool(forKey: Keys.passThroughTabInIDEs)
+        }
+
         if defaults.object(forKey: Keys.autoDisableSystemCapsLockSwitch) == nil {
             self.autoDisableSystemCapsLockSwitch = true
         } else {
@@ -728,6 +746,12 @@ final class VolleySettings: ObservableObject {
             self.inheritInputSourceAcrossWindows = true
         } else {
             self.inheritInputSourceAcrossWindows = defaults.bool(forKey: Keys.inheritInputSourceAcrossWindows)
+        }
+
+        if defaults.object(forKey: Keys.preventAccidentalABCSwitch) == nil {
+            self.preventAccidentalABCSwitch = true
+        } else {
+            self.preventAccidentalABCSwitch = defaults.bool(forKey: Keys.preventAccidentalABCSwitch)
         }
 
         if defaults.object(forKey: Keys.enableAICompletion) == nil {
@@ -1261,6 +1285,8 @@ final class DefaultInputSourceKeeper {
     private var lastActivatedPID: pid_t = 0
     private var recentlyLaunchedPIDs: [pid_t: CFAbsoluteTime] = [:]
     private var restoreAttemptsForCurrentActivation = 0
+    private var accidentalRestoreWindowStart: CFAbsoluteTime = 0
+    private var accidentalRestoreCountInWindow = 0
     private var lastSelfSelectTime: CFAbsoluteTime = 0
     private var pendingChecks: [DispatchWorkItem] = []
     private var workspaceObservers: [NSObjectProtocol] = []
@@ -1428,10 +1454,42 @@ final class DefaultInputSourceKeeper {
             return
         }
 
-        // Outside of an app launch/switch: if user explicitly picked another non-ASCII IME
-        // (e.g. Apple Shuangpin), pause auto-switching until they switch back to Volley.
+        // Outside of an app launch/switch:
+        // 1. If user explicitly picked another non-ASCII IME (e.g. Apple Shuangpin), pause auto-switching
+        //    until they switch back to Volley.
         if !Self.isSystemASCIIKeyboardLayoutID(currentID) {
             userManuallySwitchedToOtherIME = true
+            return
+        }
+
+        // 2. If macOS jumped to ABC while the user was actively typing (e.g. accidental Fn/Globe or
+        //    Ctrl+Space), immediately restore Volley — while still respecting deliberate mouse clicks
+        //    on ABC in the menu bar when no key was just pressed.
+        let recentTypingKey = (now - MacroExecutionManager.shared.lastKeyboardActivityTime) <= 1.2
+        if VolleySettings.shared.preventAccidentalABCSwitch,
+           !userManuallySwitchedToOtherIME,
+           recentTypingKey {
+            if now - accidentalRestoreWindowStart > 3.0 {
+                accidentalRestoreWindowStart = now
+                accidentalRestoreCountInWindow = 0
+            }
+            guard accidentalRestoreCountInWindow < 3 else { return }
+            accidentalRestoreCountInWindow += 1
+            let work = DispatchWorkItem { [weak self] in
+                guard let self,
+                      VolleySettings.shared.preventAccidentalABCSwitch,
+                      !self.userManuallySwitchedToOtherIME,
+                      !IsSecureEventInputEnabled(),
+                      let cur = Self.currentInputSourceID(),
+                      Self.isSystemASCIIKeyboardLayoutID(cur) else {
+                    return
+                }
+                if self.selectVolleyInputSource() {
+                    Self.logger.info("Restored Volley after accidental keyboard switch to \(cur, privacy: .public)")
+                }
+            }
+            pendingChecks.append(work)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: work)
         }
     }
 

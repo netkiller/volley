@@ -565,6 +565,86 @@ private final class SettingsUIState: ObservableObject {
         scanMessageIsWarningByKeyboardID[device.id] = false
     }
 
+    func browseScriptFile(for deviceID: String) {
+        let panel = NSOpenPanel()
+        panel.title = "选择脚本或应用程序"
+        panel.message = "可选择 Shell/Python/AppleScript 脚本、可执行文件、应用程序（.app）或任意文件/文件夹"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.treatsFilePackagesAsDirectories = false
+        panel.allowsMultipleSelection = false
+
+        // If user already typed an existing path in the draft command, start in its parent folder
+        if let existing = draftScriptCommandByKeyboardID[deviceID]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !existing.isEmpty {
+            let candidatePath = Self.extractPathHint(from: existing)
+            if let candidatePath, FileManager.default.fileExists(atPath: candidatePath) {
+                let url = URL(fileURLWithPath: candidatePath)
+                panel.directoryURL = url.deletingLastPathComponent()
+            }
+        }
+
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        draftScriptCommandByKeyboardID[deviceID] = Self.buildShellCommand(for: url)
+    }
+
+    private static func extractPathHint(from command: String) -> String? {
+        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let prefixes = ["open ", "/bin/zsh ", "/bin/bash ", "zsh ", "bash ", "sh ", "python3 ", "osascript "]
+        var body = trimmed
+        for prefix in prefixes where body.hasPrefix(prefix) {
+            body = String(body.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+            break
+        }
+        if (body.hasPrefix("'") && body.hasSuffix("'")) || (body.hasPrefix("\"") && body.hasSuffix("\"")) {
+            body = String(body.dropFirst().dropLast())
+        }
+        body = body.replacingOccurrences(of: "\\ ", with: " ")
+        return body.hasPrefix("/") ? body : nil
+    }
+
+    private static func shellQuoted(_ path: String) -> String {
+        let safeSet = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./-+:@")
+        if !path.isEmpty && path.unicodeScalars.allSatisfy({ safeSet.contains($0) }) {
+            return path
+        }
+        let escaped = path.replacingOccurrences(of: "'", with: "'\\''")
+        return "'\(escaped)'"
+    }
+
+    private static func buildShellCommand(for url: URL) -> String {
+        let path = url.path
+        let quoted = shellQuoted(path)
+        let ext = url.pathExtension.lowercased()
+
+        if ext == "app" {
+            return "open \(quoted)"
+        }
+        if ext == "scpt" || ext == "applescript" {
+            return "osascript \(quoted)"
+        }
+
+        var isDir: ObjCBool = false
+        let exists = FileManager.default.fileExists(atPath: path, isDirectory: &isDir)
+        if exists && isDir.boolValue {
+            return "open \(quoted)"
+        }
+
+        let isExecutable = FileManager.default.isExecutableFile(atPath: path)
+        switch ext {
+        case "sh", "zsh", "command":
+            return isExecutable ? quoted : "/bin/zsh \(quoted)"
+        case "bash":
+            return isExecutable ? quoted : "/bin/bash \(quoted)"
+        case "py":
+            return isExecutable ? quoted : "python3 \(quoted)"
+        default:
+            return isExecutable ? quoted : "open \(quoted)"
+        }
+    }
+
     func resetPressedKeys() {
         pressedKeyCodes.removeAll()
         pressedKeys.removeAll()
@@ -708,6 +788,8 @@ private struct SettingsRootView: View {
                         }
                     }
 
+                Toggle("在 IDE（IDEA / Xcode / VS Code 等）中透传 Tab 给编辑器", isOn: $settings.passThroughTabInIDEs)
+
                 Picker("大小写键 (⇪) 行为", selection: $settings.capsLockBehavior) {
                     ForEach(CapsLockBehavior.allCases) { mode in
                         Text(mode.displayTitle).tag(mode)
@@ -737,6 +819,8 @@ private struct SettingsRootView: View {
                             uiState.systemPerDocumentInputEnabled = SystemPerDocumentInputManager.isPerDocumentInputEnabled
                         }
                     }
+
+                Toggle("打字时防止误触快捷键（如 ⌃Space / 🌐）切回 ABC", isOn: $settings.preventAccidentalABCSwitch)
 
                 HStack(spacing: 8) {
                     Circle()
@@ -2610,10 +2694,16 @@ private struct SettingsRootView: View {
                             .foregroundStyle(.secondary)
                             .frame(width: 56, alignment: .leading)
 
-                        TextField("", text: draftScriptBinding, prompt: Text("例如：echo hello > /tmp/test.txt"))
+                        TextField("", text: draftScriptBinding, prompt: Text("例如：/path/to/script.sh 或 open /Applications/Safari.app"))
                             .labelsHidden()
                             .font(.system(size: 12, design: .monospaced))
                             .textFieldStyle(.roundedBorder)
+
+                        Button("浏览…") {
+                            uiState.browseScriptFile(for: device.id)
+                        }
+                        .controlSize(.regular)
+                        .help("选择本地脚本、可执行文件或应用程序（.app）")
                     }
 
                     if isEditingMacro {
@@ -2632,7 +2722,7 @@ private struct SettingsRootView: View {
                 }
 
                 if currentActionType == .runScript {
-                    Text("使用 /bin/zsh -c 在后台执行，支持标准 Shell 命令、管道与重定向（例如 echo hello > /tmp/test.txt）。")
+                    Text("使用 /bin/zsh -c 在后台执行，可点击「浏览…」直接选择脚本或 .app 应用，也支持手动输入 Shell 命令、管道与重定向。")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }

@@ -523,7 +523,9 @@ final class VolleyInputController: IMKInputController {
         let hasCmdCtrlOpt = !modifiers.intersection([.command, .control, .option]).isEmpty
         let hasShift = modifiers.contains(.shift)
 
-        let shouldPassThroughTab = TerminalAppDetector.shared.shouldPassThroughTab()
+        let shouldPassThroughTab = TerminalAppDetector.shared.shouldPassThroughTab(
+            includeIDEs: VolleySettings.shared.passThroughTabInIDEs
+        )
 
         // 1. Active AI continuation capsule interception
         if let suggestion = activeCompletionText, !suggestion.isEmpty {
@@ -766,7 +768,10 @@ final class VolleyInputController: IMKInputController {
         }
 
         let cols = max(1, VolleySettings.shared.pageSize)
-        let passThroughTab = TerminalAppDetector.shared.shouldPassThroughTab(clientBundleID: client.bundleIdentifier())
+        let passThroughTab = TerminalAppDetector.shared.shouldPassThroughTab(
+            clientBundleID: client.bundleIdentifier(),
+            includeIDEs: VolleySettings.shared.passThroughTabInIDEs
+        )
         let cursorRect = currentCursorRect(for: client)
         EnglishPredictionPanelController.shared.update(
             typedPrefix: englishWordBuffer,
@@ -1438,8 +1443,11 @@ final class VolleyInputController: IMKInputController {
             }
 
             switch keyCode {
-            case 48: // Tab -> pass through in terminals/IDEs for shell/code completion & indent; commit elsewhere (IMK fallback)
-                if TerminalAppDetector.shared.shouldPassThroughTab(clientBundleID: client.bundleIdentifier()) {
+            case 48: // Tab -> pass through in terminals (and optionally IDEs); commit elsewhere (IMK fallback)
+                if TerminalAppDetector.shared.shouldPassThroughTab(
+                    clientBundleID: client.bundleIdentifier(),
+                    includeIDEs: VolleySettings.shared.passThroughTabInIDEs
+                ) {
                     dismissEnglishPredictions(clearBuffer: true)
                     return false
                 }
@@ -1760,7 +1768,10 @@ final class VolleyInputController: IMKInputController {
             // Handle active AI completion suggestion before normal idle keys
             if let suggestion = activeCompletionText {
                 if !hasShift && keyCode == settings.llmAcceptKey.keyCode {
-                    if keyCode == 48 && TerminalAppDetector.shared.shouldPassThroughTab(clientBundleID: client.bundleIdentifier()) {
+                    if keyCode == 48 && TerminalAppDetector.shared.shouldPassThroughTab(
+                        clientBundleID: client.bundleIdentifier(),
+                        includeIDEs: VolleySettings.shared.passThroughTabInIDEs
+                    ) {
                         dismissAICompletion()
                         return false
                     }

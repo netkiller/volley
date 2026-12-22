@@ -127,19 +127,25 @@ public nonisolated final class TerminalAppDetector: @unchecked Sendable {
         return Self.isTerminalBundleIdentifier(NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
     }
 
-    /// Returns `true` when the active app is a terminal, SSH client, IDE (e.g. IntelliJ IDEA),
-    /// or code editor where Tab should pass directly to the app for indentation / code completion.
-    public func shouldPassThroughTab(clientBundleID: String? = nil) -> Bool {
-        if Self.isTabPassthroughBundleIdentifier(clientBundleID) {
+    /// Returns `true` when the active app is a terminal / SSH client (always),
+    /// or an IDE / code editor (only when `includeIDEs` is `true`).
+    public func shouldPassThroughTab(clientBundleID: String? = nil, includeIDEs: Bool = false) -> Bool {
+        if isFrontmostAppTerminal(clientBundleID: clientBundleID) {
+            return true
+        }
+        guard includeIDEs else {
+            return false
+        }
+        if Self.isIDEOrCodeEditorBundleIdentifier(clientBundleID) {
             return true
         }
         lock.lock()
         let cached = cachedFrontmostBundleID
         lock.unlock()
-        if Self.isTabPassthroughBundleIdentifier(cached) {
+        if Self.isIDEOrCodeEditorBundleIdentifier(cached) {
             return true
         }
-        return Self.isTabPassthroughBundleIdentifier(NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
+        return Self.isIDEOrCodeEditorBundleIdentifier(NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
     }
 
     public static func isTerminalBundleIdentifier(_ bundleIdentifier: String?) -> Bool {

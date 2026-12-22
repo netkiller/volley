@@ -519,6 +519,24 @@ struct volleyTests {
         #expect(th.first?.word == "the")
         #expect(th.first?.completionSuffix == "e")
 
+        // Singular forms rank ahead of their higher-corpus-frequency plurals
+        let pic = predictor.predictions(forPrefix: "pic", limit: 5, useUserMemory: false)
+        #expect(pic.first?.word == "picture")
+        #expect(pic.dropFirst().first?.word == "pictures")
+
+        let ser = predictor.predictions(forPrefix: "ser", limit: 5, useUserMemory: false)
+        #expect(ser.first?.word == "service")
+
+        let cat = predictor.predictions(forPrefix: "cat", limit: 5, useUserMemory: false)
+        #expect(cat.first?.word == "category")
+
+        // Non-plural exceptions (e.g. "does" vs "doe") must not be inverted
+        let doe = predictor.predictions(forPrefix: "do", limit: 10, useUserMemory: false)
+        if let doesIdx = doe.firstIndex(where: { $0.word == "does" }),
+           let doeIdx = doe.firstIndex(where: { $0.word == "doe" }) {
+            #expect(doesIdx < doeIdx)
+        }
+
         // Title-case preservation
         let impl = predictor.predictions(forPrefix: "Impl", limit: 5)
         #expect(impl.contains(where: { $0.word == "Implement" && $0.completionSuffix == "ement" }))
