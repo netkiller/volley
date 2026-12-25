@@ -1029,6 +1029,14 @@ final class VolleyInputController: IMKInputController {
         aiItem.state = VolleySettings.shared.enableAICompletion ? .on : .off
         menu.addItem(aiItem)
 
+        let macroItem = NSMenuItem(
+            title: "宏定义",
+            action: #selector(showMacroSettingsMenuAction(_:)),
+            keyEquivalent: ""
+        )
+        macroItem.target = self
+        menu.addItem(macroItem)
+
         menu.addItem(.separator())
 
         let websiteItem = NSMenuItem(
@@ -1058,6 +1066,10 @@ final class VolleyInputController: IMKInputController {
         if let url = URL(string: "https://ai.netkiller.cn") {
             NSWorkspace.shared.open(url)
         }
+    }
+
+    @objc private func showMacroSettingsMenuAction(_ sender: Any?) {
+        SettingsWindowController.shared.show(selectedTab: 4)
     }
 
     @objc private func showAboutMenuAction(_ sender: Any?) {
@@ -1143,7 +1155,8 @@ final class VolleyInputController: IMKInputController {
                 connectedIDs: connectedIDs,
                 keyCode: event.keyCode,
                 hidUsage: src.hidUsage,
-                modifiers: event.modifierFlags
+                modifiers: event.modifierFlags,
+                activeAppBundleID: textClient.bundleIdentifier() ?? NSWorkspace.shared.frontmostApplication?.bundleIdentifier
             ) {
                 lastActiveKeyboardDeviceID = src.deviceID
                 lastActiveKeyboardRole = .macro

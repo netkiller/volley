@@ -11,6 +11,12 @@ import Combine
 import SwiftUI
 import UniformTypeIdentifiers
 
+private struct RunningAppOption: Identifiable, Hashable {
+    var id: String { bundleID }
+    let bundleID: String
+    let displayName: String
+}
+
 private enum ChordTestResult: Equatable {
     case idle
     case supported
@@ -255,6 +261,7 @@ private final class SettingsUIState: ObservableObject {
 
     enum KeyScanTarget: Equatable {
         case macroTrigger(deviceID: String)
+        case macroCustomFunctionKey(deviceID: String)
         case morseStraightKey(deviceID: String)
         case morseDotKey(deviceID: String)
         case morseDashKey(deviceID: String)
@@ -262,6 +269,7 @@ private final class SettingsUIState: ObservableObject {
         var deviceID: String {
             switch self {
             case .macroTrigger(let id),
+                 .macroCustomFunctionKey(let id),
                  .morseStraightKey(let id),
                  .morseDotKey(let id),
                  .morseDashKey(let id):
@@ -271,16 +279,40 @@ private final class SettingsUIState: ObservableObject {
     }
 
     // Keyboard assignment, macro & Morse scanning UI state (no @State macro used)
+    @Published var runningApps: [RunningAppOption] = []
     @Published var activeScanTarget: KeyScanTarget? = nil
     @Published var localLiveScanModifiers: NSEvent.ModifierFlags = []
     @Published var scanMessageByKeyboardID: [String: String] = [:]
     @Published var scanMessageIsWarningByKeyboardID: [String: Bool] = [:]
     @Published var scannedKeysByKeyboardID: [String: ScannedKeyboardKey] = [:]
+    @Published var scannedCustomFunctionKeysByKeyboardID: [String: ScannedKeyboardKey] = [:]
     @Published var editingMacroIDByKeyboardID: [String: UUID] = [:]
+    @Published var draftTargetAppBundleIDByKeyboardID: [String: String] = [:]
+    @Published var draftTargetAppNameByKeyboardID: [String: String] = [:]
     @Published var draftActionTypeByKeyboardID: [String: MacroActionType] = [:]
     @Published var draftOutputTextByKeyboardID: [String: String] = [:]
-    @Published var draftFunctionKeyByKeyboardID: [String: MacroFunctionKey] = [:]
+    @Published var draftFunctionKeySelectionByKeyboardID: [String: String] = [:]
     @Published var draftScriptCommandByKeyboardID: [String: String] = [:]
+
+    func refreshRunningApps() {
+        let myBundleID = Bundle.main.bundleIdentifier?.lowercased() ?? "cn.netkiller.inputmethod.volley"
+        var seen = Set<String>()
+        var options: [RunningAppOption] = []
+        for app in NSWorkspace.shared.runningApplications {
+            guard app.activationPolicy == .regular,
+                  let rawBundleID = app.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawBundleID.isEmpty else {
+                continue
+            }
+            let lower = rawBundleID.lowercased()
+            guard lower != myBundleID, seen.insert(lower).inserted else { continue }
+            let name = app.localizedName?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let displayName = (name?.isEmpty == false) ? name! : rawBundleID
+            options.append(RunningAppOption(bundleID: rawBundleID, displayName: displayName))
+        }
+        options.sort { $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending }
+        runningApps = options
+    }
 
     var scanningKeyboardID: String? {
         activeScanTarget?.deviceID
@@ -301,6 +333,8 @@ private final class SettingsUIState: ObservableObject {
         switch target {
         case .macroTrigger:
             scanMessageByKeyboardID[device.id] = "请按下「\(device.displayName)」上的按键或组合键（如 ⌘+O）…"
+        case .macroCustomFunctionKey:
+            scanMessageByKeyboardID[device.id] = "请在任意键盘上按下要输出的按键或组合键（如 ⌘+⇧+P）…"
         case .morseStraightKey:
             scanMessageByKeyboardID[device.id] = "请按下「\(device.displayName)」上作为电键的按键…"
         case .morseDotKey:
@@ -312,6 +346,13 @@ private final class SettingsUIState: ObservableObject {
 
         KeyboardDeviceManager.shared.setMacroScanHandler { [weak self] scanned in
             guard let self, self.activeScanTarget == target else { return }
+
+            // Trigger / Morse keys must come from the target physical keyboard;
+            // custom output function keys may be scanned from any connected keyboard (e.g. main keyboard).
+            if case .macroCustomFunctionKey = target {
+                self.applyScannedKey(scanned, for: target)
+                return
+            }
 
             if let sourceID = scanned.deviceID, sourceID != device.id {
                 let otherName = scanned.deviceName ?? "其他键盘"
@@ -337,6 +378,9 @@ private final class SettingsUIState: ObservableObject {
         switch target {
         case .macroTrigger:
             scannedKeysByKeyboardID[deviceID] = scanned
+        case .macroCustomFunctionKey:
+            scannedCustomFunctionKeysByKeyboardID[deviceID] = scanned
+            draftFunctionKeySelectionByKeyboardID[deviceID] = KeyboardMacro.customFunctionKeyID
         case .morseStraightKey:
             if let device {
                 let binding = MorseKeyBinding(
@@ -484,7 +528,11 @@ private final class SettingsUIState: ObservableObject {
         case .insertText:
             return !(draftOutputTextByKeyboardID[deviceID] ?? "").isEmpty
         case .functionKey:
-            return true
+            let selection = draftFunctionKeySelectionByKeyboardID[deviceID] ?? KeyboardMacro.customFunctionKeyID
+            if selection == KeyboardMacro.customFunctionKeyID {
+                return scannedCustomFunctionKeysByKeyboardID[deviceID] != nil
+            }
+            return MacroFunctionKey(rawValue: selection) != nil
         case .runScript:
             return !(draftScriptCommandByKeyboardID[deviceID] ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -496,6 +544,7 @@ private final class SettingsUIState: ObservableObject {
         if activeScanTarget?.deviceID == device.id {
             stopMacroScan(clearMessageFor: device.id)
         }
+        refreshRunningApps()
         editingMacroIDByKeyboardID[device.id] = macro.id
         scannedKeysByKeyboardID[device.id] = ScannedKeyboardKey(
             deviceID: device.id,
@@ -505,11 +554,29 @@ private final class SettingsUIState: ObservableObject {
             modifierRawValue: macro.modifierRawValue,
             displayName: macro.keyDisplayName
         )
+        draftTargetAppBundleIDByKeyboardID[device.id] = macro.targetAppBundleID ?? ""
+        draftTargetAppNameByKeyboardID[device.id] = macro.targetAppName ?? ""
         draftActionTypeByKeyboardID[device.id] = macro.actionType
         draftOutputTextByKeyboardID[device.id] = macro.outputText
-        draftFunctionKeyByKeyboardID[device.id] = macro.resolvedFunctionKey ?? .copy
+        if macro.isCustomFunctionKey, let customCode = macro.customFunctionKeyCode {
+            draftFunctionKeySelectionByKeyboardID[device.id] = KeyboardMacro.customFunctionKeyID
+            scannedCustomFunctionKeysByKeyboardID[device.id] = ScannedKeyboardKey(
+                deviceID: nil,
+                deviceName: nil,
+                keyCode: customCode,
+                hidUsage: HIDKeyMapping.hidUsage(forMacKeyCode: customCode),
+                modifierRawValue: macro.customFunctionModifierRawValue,
+                displayName: macro.formattedCustomFunctionKey
+            )
+        } else if let preset = macro.resolvedFunctionKey {
+            draftFunctionKeySelectionByKeyboardID[device.id] = preset.rawValue
+            scannedCustomFunctionKeysByKeyboardID.removeValue(forKey: device.id)
+        } else {
+            draftFunctionKeySelectionByKeyboardID[device.id] = KeyboardMacro.customFunctionKeyID
+            scannedCustomFunctionKeysByKeyboardID.removeValue(forKey: device.id)
+        }
         draftScriptCommandByKeyboardID[device.id] = macro.scriptCommand
-        scanMessageByKeyboardID[device.id] = "正在编辑宏「\(macro.keyDisplayName)」，修改后点击「保存」即可生效"
+        scanMessageByKeyboardID[device.id] = "正在编辑宏「\(macro.scopeDisplayName) · \(macro.keyDisplayName)」，修改后点击「保存」即可生效"
         scanMessageIsWarningByKeyboardID[device.id] = false
     }
 
@@ -519,7 +586,11 @@ private final class SettingsUIState: ObservableObject {
         }
         editingMacroIDByKeyboardID.removeValue(forKey: deviceID)
         scannedKeysByKeyboardID.removeValue(forKey: deviceID)
+        scannedCustomFunctionKeysByKeyboardID.removeValue(forKey: deviceID)
+        draftTargetAppBundleIDByKeyboardID[deviceID] = ""
+        draftTargetAppNameByKeyboardID[deviceID] = ""
         draftOutputTextByKeyboardID[deviceID] = ""
+        draftFunctionKeySelectionByKeyboardID[deviceID] = KeyboardMacro.customFunctionKeyID
         draftScriptCommandByKeyboardID[deviceID] = ""
         scanMessageByKeyboardID.removeValue(forKey: deviceID)
         scanMessageIsWarningByKeyboardID.removeValue(forKey: deviceID)
@@ -528,23 +599,46 @@ private final class SettingsUIState: ObservableObject {
     func addMacro(for device: KeyboardDeviceInfo, settings: VolleySettings, connectedIDs: Set<String>) {
         guard let scanned = scannedKeysByKeyboardID[device.id] else { return }
         let editingID = editingMacroIDByKeyboardID[device.id]
+        let rawTargetBundleID = (draftTargetAppBundleIDByKeyboardID[device.id] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetBundleID: String? = rawTargetBundleID.isEmpty ? nil : rawTargetBundleID
+        let targetAppName: String?
+        if let targetBundleID {
+            if let live = runningApps.first(where: { $0.bundleID.caseInsensitiveCompare(targetBundleID) == .orderedSame }) {
+                targetAppName = live.displayName
+            } else if let saved = draftTargetAppNameByKeyboardID[device.id], !saved.isEmpty {
+                targetAppName = saved
+            } else {
+                targetAppName = targetBundleID
+            }
+        } else {
+            targetAppName = nil
+        }
+
         let actionType = draftActionTypeByKeyboardID[device.id] ?? .insertText
         let outputText = KeyboardMacro.clampedInsertText(draftOutputTextByKeyboardID[device.id] ?? "")
-        let functionKey = draftFunctionKeyByKeyboardID[device.id] ?? .copy
+        let selectedFunctionKeyID = draftFunctionKeySelectionByKeyboardID[device.id] ?? KeyboardMacro.customFunctionKeyID
+        let customScanned = scannedCustomFunctionKeysByKeyboardID[device.id]
         let scriptCommand = (draftScriptCommandByKeyboardID[device.id] ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
         guard canAddMacro(for: device.id) else { return }
 
+        let isCustomFn = (actionType == .functionKey && selectedFunctionKeyID == KeyboardMacro.customFunctionKeyID)
         let macro = KeyboardMacro(
             id: editingID ?? UUID(),
             keyCode: scanned.keyCode,
             hidUsage: scanned.hidUsage,
             modifierRawValue: scanned.modifierRawValue,
             keyDisplayName: scanned.displayName,
+            targetAppBundleID: targetBundleID,
+            targetAppName: targetAppName,
             actionType: actionType,
             outputText: outputText,
-            functionKeyID: functionKey.rawValue,
+            functionKeyID: selectedFunctionKeyID,
+            customFunctionKeyCode: isCustomFn ? customScanned?.keyCode : nil,
+            customFunctionModifierRawValue: isCustomFn ? (customScanned?.modifierRawValue ?? 0) : 0,
+            customFunctionKeyDisplayName: isCustomFn ? customScanned?.displayName : nil,
             scriptCommand: scriptCommand
         )
         settings.addOrUpdateMacro(macro, for: device, connectedIDs: connectedIDs)
@@ -554,14 +648,16 @@ private final class SettingsUIState: ObservableObject {
         case .insertText:
             draftOutputTextByKeyboardID[device.id] = ""
         case .functionKey:
-            break
+            if isCustomFn {
+                scannedCustomFunctionKeysByKeyboardID.removeValue(forKey: device.id)
+            }
         case .runScript:
             draftScriptCommandByKeyboardID[device.id] = ""
         }
         let summary = macro.actionSummary
         let preview = summary.count > 40 ? "\(summary.prefix(40))…" : summary
         let verb = editingID != nil ? "已更新宏" : "已添加宏"
-        scanMessageByKeyboardID[device.id] = "\(verb)：\(macro.keyDisplayName) → [\(actionType.displayTitle)] \(preview)"
+        scanMessageByKeyboardID[device.id] = "\(verb)（\(macro.scopeDisplayName)）：\(macro.keyDisplayName) → [\(actionType.displayTitle)] \(preview)"
         scanMessageIsWarningByKeyboardID[device.id] = false
     }
 
@@ -709,6 +805,7 @@ private struct SettingsRootView: View {
         .frame(width: 620, height: 680)
         .onAppear {
             uiState.refreshLearnedCount()
+            uiState.refreshRunningApps()
             keyboardManager.refreshPermissionAndDevices()
             macroManager.refreshPermissionAndTap()
         }
@@ -721,6 +818,7 @@ private struct SettingsRootView: View {
             if newTab != 4 {
                 uiState.stopMacroScan()
             } else {
+                uiState.refreshRunningApps()
                 keyboardManager.refreshPermissionAndDevices()
                 macroManager.refreshPermissionAndTap()
             }
@@ -2498,15 +2596,45 @@ private struct SettingsRootView: View {
         showDeviceSuffix: Bool
     ) -> some View {
         let isScanningThis = (uiState.activeScanTarget == .macroTrigger(deviceID: device.id))
+        let isScanningCustomFn = (uiState.activeScanTarget == .macroCustomFunctionKey(deviceID: device.id))
         let editingMacroID = uiState.editingMacroIDByKeyboardID[device.id]
         let isEditingMacro = (editingMacroID != nil)
         let scannedKey = uiState.scannedKeysByKeyboardID[device.id]
+        let scannedCustomFnKey = uiState.scannedCustomFunctionKeysByKeyboardID[device.id]
         let liveMods = keyboardManager.liveScanningModifiers.union(uiState.localLiveScanModifiers)
         let liveModTokens = HIDKeyMapping.modifierTokens(for: liveMods)
 
+        let selectedTargetAppID = uiState.draftTargetAppBundleIDByKeyboardID[device.id] ?? ""
+        let targetAppBinding = Binding<String>(
+            get: { uiState.draftTargetAppBundleIDByKeyboardID[device.id] ?? "" },
+            set: { newBundleID in
+                uiState.draftTargetAppBundleIDByKeyboardID[device.id] = newBundleID
+                if let match = uiState.runningApps.first(where: { $0.bundleID == newBundleID }) {
+                    uiState.draftTargetAppNameByKeyboardID[device.id] = match.displayName
+                } else if newBundleID.isEmpty {
+                    uiState.draftTargetAppNameByKeyboardID[device.id] = ""
+                }
+            }
+        )
+        let pickerApps: [RunningAppOption] = {
+            var list = uiState.runningApps
+            if !selectedTargetAppID.isEmpty,
+               !list.contains(where: { $0.bundleID.caseInsensitiveCompare(selectedTargetAppID) == .orderedSame }) {
+                let savedName = uiState.draftTargetAppNameByKeyboardID[device.id]
+                let label = (savedName?.isEmpty == false) ? "\(savedName!)（未运行）" : "\(selectedTargetAppID)（未运行）"
+                list.insert(RunningAppOption(bundleID: selectedTargetAppID, displayName: label), at: 0)
+            }
+            return list
+        }()
+
         let actionTypeBinding = Binding<MacroActionType>(
             get: { uiState.draftActionTypeByKeyboardID[device.id] ?? .insertText },
-            set: { uiState.draftActionTypeByKeyboardID[device.id] = $0 }
+            set: { newType in
+                uiState.draftActionTypeByKeyboardID[device.id] = newType
+                if newType != .functionKey, uiState.activeScanTarget == .macroCustomFunctionKey(deviceID: device.id) {
+                    uiState.stopMacroScan(clearMessageFor: device.id)
+                }
+            }
         )
         let currentActionType = uiState.draftActionTypeByKeyboardID[device.id] ?? .insertText
 
@@ -2517,9 +2645,16 @@ private struct SettingsRootView: View {
             }
         )
         let draftTextCount = (uiState.draftOutputTextByKeyboardID[device.id] ?? "").count
-        let draftFunctionKeyBinding = Binding<MacroFunctionKey>(
-            get: { uiState.draftFunctionKeyByKeyboardID[device.id] ?? .copy },
-            set: { uiState.draftFunctionKeyByKeyboardID[device.id] = $0 }
+        let currentFunctionKeySelection = uiState.draftFunctionKeySelectionByKeyboardID[device.id] ?? KeyboardMacro.customFunctionKeyID
+        let draftFunctionKeySelectionBinding = Binding<String>(
+            get: { uiState.draftFunctionKeySelectionByKeyboardID[device.id] ?? KeyboardMacro.customFunctionKeyID },
+            set: { newValue in
+                uiState.draftFunctionKeySelectionByKeyboardID[device.id] = newValue
+                if newValue != KeyboardMacro.customFunctionKeyID,
+                   uiState.activeScanTarget == .macroCustomFunctionKey(deviceID: device.id) {
+                    uiState.stopMacroScan(clearMessageFor: device.id)
+                }
+            }
         )
         let draftScriptBinding = Binding<String>(
             get: { uiState.draftScriptCommandByKeyboardID[device.id] ?? "" },
@@ -2541,6 +2676,39 @@ private struct SettingsRootView: View {
         return Section(sectionTitle) {
             // Add macro editor block
             VStack(alignment: .leading, spacing: 10) {
+                // Row 0: Target application scope selector (全局 or specific running app)
+                HStack(spacing: 8) {
+                    Text("生效应用")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 56, alignment: .leading)
+
+                    Picker("生效应用", selection: targetAppBinding) {
+                        Text("全局（所有应用）").tag("")
+                        if !pickerApps.isEmpty {
+                            Divider()
+                            ForEach(pickerApps) { app in
+                                Text(app.displayName).tag(app.bundleID)
+                            }
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(maxWidth: 270, alignment: .leading)
+
+                    Button {
+                        uiState.refreshRunningApps()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.borderless)
+                    .help("刷新当前已启动的应用列表")
+
+                    Spacer()
+                }
+
                 // Row 1: Key scanner with control-key SF Symbol icons
                 HStack(spacing: 8) {
                     Text("触发按键")
@@ -2679,9 +2847,11 @@ private struct SettingsRootView: View {
                             .foregroundStyle(.secondary)
                             .frame(width: 56, alignment: .leading)
 
-                        Picker("功能按键", selection: draftFunctionKeyBinding) {
+                        Picker("功能按键", selection: draftFunctionKeySelectionBinding) {
+                            Text("自定义（扫描一组按键）").tag(KeyboardMacro.customFunctionKeyID)
+                            Divider()
                             ForEach(MacroFunctionKey.allCases) { fnKey in
-                                Text(fnKey.displayTitle).tag(fnKey)
+                                Text(fnKey.displayTitle).tag(fnKey.rawValue)
                             }
                         }
                         .labelsHidden()
@@ -2721,6 +2891,98 @@ private struct SettingsRootView: View {
                     .disabled(!uiState.canAddMacro(for: device.id))
                 }
 
+                if currentActionType == .functionKey && currentFunctionKeySelection == KeyboardMacro.customFunctionKeyID {
+                    HStack(spacing: 8) {
+                        Text("输出按键")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 56, alignment: .leading)
+
+                        if isScanningCustomFn {
+                            HStack(spacing: 6) {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                if !liveModTokens.isEmpty {
+                                    KeyShortcutBadgesView(tokens: liveModTokens, isHighlighted: true)
+                                    Text("+ …")
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .foregroundStyle(Color.accentColor)
+                                } else {
+                                    Text("请按下要输出的按键或组合键…")
+                                        .font(.system(size: 12, weight: .medium))
+                                        .foregroundStyle(Color.accentColor)
+                                }
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(Color.accentColor.opacity(0.10))
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .stroke(Color.accentColor.opacity(0.55), lineWidth: 1)
+                            )
+                        } else if let scannedCustomFnKey {
+                            let customTokens = HIDKeyMapping.shortcutTokens(
+                                keyCode: scannedCustomFnKey.keyCode,
+                                modifierRawValue: scannedCustomFnKey.modifierRawValue,
+                                hidUsage: scannedCustomFnKey.hidUsage
+                            )
+                            HStack(spacing: 6) {
+                                KeyShortcutBadgesView(tokens: customTokens, isHighlighted: true)
+                                if customTokens.contains(where: { $0.sfSymbol != nil }) {
+                                    Text(
+                                        HIDKeyMapping.formatReadableShortcut(
+                                            keyCode: scannedCustomFnKey.keyCode,
+                                            modifierRawValue: scannedCustomFnKey.modifierRawValue,
+                                            hidUsage: scannedCustomFnKey.hidUsage
+                                        )
+                                    )
+                                    .font(.system(size: 12, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                }
+                            }
+                        } else {
+                            Text("未扫描")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.tertiary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .fill(Color.secondary.opacity(0.08))
+                                )
+                        }
+
+                        Spacer()
+
+                        if isScanningCustomFn {
+                            Button("停止扫描") {
+                                uiState.stopMacroScan(clearMessageFor: device.id)
+                            }
+                            .controlSize(.small)
+                        } else {
+                            Button {
+                                uiState.startKeyScan(
+                                    target: .macroCustomFunctionKey(deviceID: device.id),
+                                    device: device
+                                )
+                            } label: {
+                                Label(
+                                    scannedCustomFnKey == nil ? "扫描按键" : "重新扫描",
+                                    systemImage: "dot.radiowaves.left.and.right"
+                                )
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+
+                    Text("可在任意键盘上按下要输出的按键或组合键（如 ⌘⇧P、⌃⇥）；也可直接在上方下拉列表选择预设功能键。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+
                 if currentActionType == .runScript {
                     Text("使用 /bin/zsh -c 在后台执行，可点击「浏览…」直接选择脚本或 .app 应用，也支持手动输入 Shell 命令、管道与重定向。")
                         .font(.caption2)
@@ -2748,6 +3010,20 @@ private struct SettingsRootView: View {
                         hidUsage: macro.hidUsage
                     )
                     HStack(spacing: 8) {
+                        Text(macro.scopeDisplayName)
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(macro.isGlobalScope ? Color.secondary : Color.teal)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(
+                                Capsule().fill(
+                                    macro.isGlobalScope
+                                        ? Color.secondary.opacity(0.12)
+                                        : Color.teal.opacity(0.14)
+                                )
+                            )
+                            .lineLimit(1)
+
                         KeyShortcutBadgesView(tokens: tokens, isHighlighted: false)
 
                         Image(systemName: "arrow.right")
@@ -3135,6 +3411,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             uiState.selectedTab = selectedTab
         }
         uiState.refreshLearnedCount()
+        uiState.refreshRunningApps()
         KeyboardDeviceManager.shared.refreshPermissionAndDevices()
         MacroExecutionManager.shared.refreshPermissionAndTap()
         if let window {
@@ -3177,6 +3454,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
+        uiState.refreshRunningApps()
         KeyboardDeviceManager.shared.refreshPermissionAndDevices()
         MacroExecutionManager.shared.refreshPermissionAndTap()
     }

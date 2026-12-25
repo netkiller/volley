@@ -313,6 +313,7 @@ enum MacroFunctionKey: String, Codable, CaseIterable, Identifiable {
 
 struct KeyboardMacro: Codable, Identifiable, Equatable {
     static let maxInsertTextLength: Int = 255
+    static let customFunctionKeyID: String = "__custom__"
 
     /// Clamps macro output text to 255 Unicode characters (extended grapheme clusters),
     /// preserving all Unicode symbols, surrogate pairs, and multi-codepoint emojis intact.
@@ -326,9 +327,16 @@ struct KeyboardMacro: Codable, Identifiable, Equatable {
     var hidUsage: UInt32
     var modifierRawValue: UInt
     var keyDisplayName: String
+    /// Optional target application bundle identifier (`nil` or empty = global across all apps).
+    var targetAppBundleID: String?
+    /// Cached display name of the target application (e.g. "终端", "Safari 浏览器").
+    var targetAppName: String?
     var actionType: MacroActionType
     var outputText: String
     var functionKeyID: String
+    var customFunctionKeyCode: UInt16?
+    var customFunctionModifierRawValue: UInt
+    var customFunctionKeyDisplayName: String?
     var scriptCommand: String
 
     init(
@@ -337,9 +345,14 @@ struct KeyboardMacro: Codable, Identifiable, Equatable {
         hidUsage: UInt32 = 0,
         modifierRawValue: UInt = 0,
         keyDisplayName: String,
+        targetAppBundleID: String? = nil,
+        targetAppName: String? = nil,
         actionType: MacroActionType = .insertText,
         outputText: String = "",
-        functionKeyID: String = MacroFunctionKey.copy.rawValue,
+        functionKeyID: String = KeyboardMacro.customFunctionKeyID,
+        customFunctionKeyCode: UInt16? = nil,
+        customFunctionModifierRawValue: UInt = 0,
+        customFunctionKeyDisplayName: String? = nil,
         scriptCommand: String = ""
     ) {
         self.id = id
@@ -347,15 +360,27 @@ struct KeyboardMacro: Codable, Identifiable, Equatable {
         self.hidUsage = hidUsage
         self.modifierRawValue = modifierRawValue
         self.keyDisplayName = keyDisplayName
+        let trimmedBundleID = targetAppBundleID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.targetAppBundleID = (trimmedBundleID?.isEmpty == false) ? trimmedBundleID : nil
+        let trimmedAppName = targetAppName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.targetAppName = (self.targetAppBundleID != nil && trimmedAppName?.isEmpty == false) ? trimmedAppName : nil
         self.actionType = actionType
         self.outputText = Self.clampedInsertText(outputText)
         self.functionKeyID = functionKeyID
+        self.customFunctionKeyCode = customFunctionKeyCode
+        self.customFunctionModifierRawValue = HIDKeyMapping.normalizedModifierRawValue(
+            NSEvent.ModifierFlags(rawValue: customFunctionModifierRawValue)
+        )
+        self.customFunctionKeyDisplayName = customFunctionKeyDisplayName
         self.scriptCommand = scriptCommand
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, keyCode, hidUsage, modifierRawValue, keyDisplayName
-        case actionType, outputText, functionKeyID, scriptCommand
+        case targetAppBundleID, targetAppName
+        case actionType, outputText, functionKeyID
+        case customFunctionKeyCode, customFunctionModifierRawValue, customFunctionKeyDisplayName
+        case scriptCommand
     }
 
     init(from decoder: Decoder) throws {
@@ -366,14 +391,63 @@ struct KeyboardMacro: Codable, Identifiable, Equatable {
         self.modifierRawValue = try container.decodeIfPresent(UInt.self, forKey: .modifierRawValue) ?? 0
         self.keyDisplayName = try container.decodeIfPresent(String.self, forKey: .keyDisplayName)
             ?? HIDKeyMapping.formatShortcut(keyCode: self.keyCode, modifiers: NSEvent.ModifierFlags(rawValue: self.modifierRawValue))
+        let rawBundleID = try container.decodeIfPresent(String.self, forKey: .targetAppBundleID)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        self.targetAppBundleID = (rawBundleID?.isEmpty == false) ? rawBundleID : nil
+        let rawAppName = try container.decodeIfPresent(String.self, forKey: .targetAppName)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        self.targetAppName = (self.targetAppBundleID != nil && rawAppName?.isEmpty == false) ? rawAppName : nil
         self.actionType = try container.decodeIfPresent(MacroActionType.self, forKey: .actionType) ?? .insertText
         self.outputText = Self.clampedInsertText(try container.decodeIfPresent(String.self, forKey: .outputText) ?? "")
         self.functionKeyID = try container.decodeIfPresent(String.self, forKey: .functionKeyID) ?? MacroFunctionKey.copy.rawValue
+        self.customFunctionKeyCode = try container.decodeIfPresent(UInt16.self, forKey: .customFunctionKeyCode)
+        let rawCustomMod = try container.decodeIfPresent(UInt.self, forKey: .customFunctionModifierRawValue) ?? 0
+        self.customFunctionModifierRawValue = HIDKeyMapping.normalizedModifierRawValue(
+            NSEvent.ModifierFlags(rawValue: rawCustomMod)
+        )
+        self.customFunctionKeyDisplayName = try container.decodeIfPresent(String.self, forKey: .customFunctionKeyDisplayName)
         self.scriptCommand = try container.decodeIfPresent(String.self, forKey: .scriptCommand) ?? ""
     }
 
+    var normalizedTargetBundleID: String? {
+        guard let raw = targetAppBundleID?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        return raw.lowercased()
+    }
+
+    var isGlobalScope: Bool {
+        normalizedTargetBundleID == nil
+    }
+
+    var scopeDisplayName: String {
+        if let name = targetAppName, !name.isEmpty {
+            return name
+        }
+        if let bid = targetAppBundleID, !bid.isEmpty {
+            return bid
+        }
+        return "全局"
+    }
+
+    var isCustomFunctionKey: Bool {
+        functionKeyID == Self.customFunctionKeyID && customFunctionKeyCode != nil
+    }
+
     var resolvedFunctionKey: MacroFunctionKey? {
-        MacroFunctionKey(rawValue: functionKeyID)
+        guard functionKeyID != Self.customFunctionKeyID else { return nil }
+        return MacroFunctionKey(rawValue: functionKeyID)
+    }
+
+    var formattedCustomFunctionKey: String {
+        if let display = customFunctionKeyDisplayName, !display.isEmpty {
+            return display
+        }
+        guard let code = customFunctionKeyCode else { return "自定义" }
+        return HIDKeyMapping.formatShortcut(
+            keyCode: code,
+            modifiers: NSEvent.ModifierFlags(rawValue: customFunctionModifierRawValue)
+        )
     }
 
     var actionSummary: String {
@@ -381,6 +455,9 @@ struct KeyboardMacro: Codable, Identifiable, Equatable {
         case .insertText:
             return outputText
         case .functionKey:
+            if isCustomFunctionKey {
+                return "自定义 (\(formattedCustomFunctionKey))"
+            }
             return resolvedFunctionKey?.displayTitle ?? functionKeyID
         case .runScript:
             return scriptCommand
@@ -967,21 +1044,29 @@ final class VolleySettings: ObservableObject {
         normalized.outputText = KeyboardMacro.clampedInsertText(macro.outputText)
 
         if let idIndex = profile.macros.firstIndex(where: { $0.id == normalized.id }) {
-            // Update the edited macro in place and remove any other entry bound to the same shortcut
+            // Update the edited macro in place and remove any other entry bound to the same (scope, shortcut)
             profile.macros[idIndex] = normalized
             profile.macros.removeAll { other in
                 other.id != normalized.id
+                    && other.normalizedTargetBundleID == normalized.normalizedTargetBundleID
                     && other.keyCode == normalized.keyCode
                     && other.modifierRawValue == normalized.modifierRawValue
             }
         } else if let existingIdx = profile.macros.firstIndex(where: {
-            $0.keyCode == normalized.keyCode && $0.modifierRawValue == normalized.modifierRawValue
+            $0.normalizedTargetBundleID == normalized.normalizedTargetBundleID
+                && $0.keyCode == normalized.keyCode
+                && $0.modifierRawValue == normalized.modifierRawValue
         }) {
             profile.macros[existingIdx].hidUsage = normalized.hidUsage
             profile.macros[existingIdx].keyDisplayName = normalized.keyDisplayName
+            profile.macros[existingIdx].targetAppBundleID = normalized.targetAppBundleID
+            profile.macros[existingIdx].targetAppName = normalized.targetAppName
             profile.macros[existingIdx].actionType = normalized.actionType
             profile.macros[existingIdx].outputText = normalized.outputText
             profile.macros[existingIdx].functionKeyID = normalized.functionKeyID
+            profile.macros[existingIdx].customFunctionKeyCode = normalized.customFunctionKeyCode
+            profile.macros[existingIdx].customFunctionModifierRawValue = normalized.customFunctionModifierRawValue
+            profile.macros[existingIdx].customFunctionKeyDisplayName = normalized.customFunctionKeyDisplayName
             profile.macros[existingIdx].scriptCommand = normalized.scriptCommand
         } else {
             profile.macros.append(normalized)
@@ -1023,7 +1108,8 @@ final class VolleySettings: ObservableObject {
         connectedIDs: Set<String> = [],
         keyCode: UInt16,
         hidUsage: UInt32?,
-        modifiers: NSEvent.ModifierFlags
+        modifiers: NSEvent.ModifierFlags,
+        activeAppBundleID: String? = nil
     ) -> KeyboardMacro? {
         let profileMacros = macros(
             forDeviceID: deviceID,
@@ -1033,7 +1119,7 @@ final class VolleySettings: ObservableObject {
         )
         guard !profileMacros.isEmpty else { return nil }
         let modRaw = HIDKeyMapping.normalizedModifierRawValue(modifiers)
-        return profileMacros.first { macro in
+        let keyMatches = profileMacros.filter { macro in
             guard macro.modifierRawValue == modRaw else { return false }
             if macro.keyCode == keyCode {
                 return true
@@ -1043,6 +1129,20 @@ final class VolleySettings: ObservableObject {
             }
             return false
         }
+        guard !keyMatches.isEmpty else { return nil }
+
+        let resolvedAppID = (activeAppBundleID ?? NSWorkspace.shared.frontmostApplication?.bundleIdentifier)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+
+        // Prefer app-specific macro matching the active frontmost application first
+        if let resolvedAppID, !resolvedAppID.isEmpty,
+           let appSpecific = keyMatches.first(where: { $0.normalizedTargetBundleID == resolvedAppID }) {
+            return appSpecific
+        }
+
+        // Fall back to global macro (targetAppBundleID == nil)
+        return keyMatches.first(where: { $0.isGlobalScope })
     }
 
     var hasAnySpecialKeyboardAssignment: Bool {

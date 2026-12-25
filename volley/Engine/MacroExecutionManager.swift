@@ -863,6 +863,12 @@ final class MacroExecutionManager: ObservableObject {
             return true
 
         case .functionKey:
+            if macro.isCustomFunctionKey, let customCode = macro.customFunctionKeyCode {
+                let flags = Self.cgFlags(from: NSEvent.ModifierFlags(rawValue: macro.customFunctionModifierRawValue))
+                executeVirtualKey(keyCode: CGKeyCode(customCode), flags: flags)
+                publishStatus("已触发自定义按键：\(macro.formattedCustomFunctionKey)", isError: false)
+                return true
+            }
             if let fnKey = macro.resolvedFunctionKey {
                 executeFunctionKey(fnKey)
                 publishStatus("已触发功能键：\(fnKey.displayTitle)", isError: false)
@@ -1016,21 +1022,35 @@ final class MacroExecutionManager: ObservableObject {
 
     // MARK: - Action 2: 功能键
 
+    private static func cgFlags(from modifiers: NSEvent.ModifierFlags) -> CGEventFlags {
+        var flags: CGEventFlags = []
+        if modifiers.contains(.command) { flags.insert(.maskCommand) }
+        if modifiers.contains(.option) { flags.insert(.maskAlternate) }
+        if modifiers.contains(.control) { flags.insert(.maskControl) }
+        if modifiers.contains(.shift) { flags.insert(.maskShift) }
+        if modifiers.contains(.function) { flags.insert(.maskSecondaryFn) }
+        return flags
+    }
+
+    private func executeVirtualKey(keyCode: CGKeyCode, flags: CGEventFlags) {
+        DispatchQueue.main.async {
+            let source = CGEventSource(stateID: .hidSystemState)
+            if let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
+               let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) {
+                down.flags = flags
+                up.flags = flags
+                down.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventMagic)
+                up.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventMagic)
+                down.post(tap: .cghidEventTap)
+                up.post(tap: .cghidEventTap)
+            }
+        }
+    }
+
     private func executeFunctionKey(_ functionKey: MacroFunctionKey) {
         switch functionKey.synthesisAction {
         case let .virtualKey(keyCode, flags):
-            DispatchQueue.main.async {
-                let source = CGEventSource(stateID: .hidSystemState)
-                if let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
-                   let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) {
-                    down.flags = flags
-                    up.flags = flags
-                    down.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventMagic)
-                    up.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventMagic)
-                    down.post(tap: .cghidEventTap)
-                    up.post(tap: .cghidEventTap)
-                }
-            }
+            executeVirtualKey(keyCode: keyCode, flags: flags)
 
         case let .systemMediaKey(nxKeyType):
             DispatchQueue.main.async {
