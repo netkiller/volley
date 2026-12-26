@@ -1240,5 +1240,6 @@ struct volleyTests {
         #expect(TerminalAppDetector.isTabPassthroughBundleIdentifier("com.todesktop.230313mzl4w4u92"))
         #expect(!TerminalAppDetector.isTabPassthroughBundleIdentifier("com.apple.Safari"))
         #expect(!TerminalAppDetector.isTabPassthroughBundleIdentifier("com.apple.Notes"))
+        #expect(!TerminalAppDetector.isTabPassthroughBundleIdentifier("com.google.antigravity"))
     }
 }

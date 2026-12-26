@@ -72,6 +72,8 @@ final class VolleyInputController: IMKInputController {
     // English mode word prediction state (direct commit; supports 5 × 4 expanded grid with SQL/Java/Python/... packs)
     private var englishWordBuffer: String = ""
     private var englishWordIsMarked: Bool = false
+    private var lastEnglishCursorLocation: Int? = nil
+    private var lastEnglishKeystrokeTime: TimeInterval = 0
     private var activeEnglishPredictions: [EnglishPrediction] = []
     private var activeEnglishPackTerms: [String] = []
     private var highlightedEnglishIndex: Int = 0
@@ -326,6 +328,7 @@ final class VolleyInputController: IMKInputController {
         if clearBuffer {
             englishWordBuffer.removeAll(keepingCapacity: true)
             englishWordIsMarked = false
+            lastEnglishCursorLocation = nil
         }
         activeEnglishPredictions.removeAll(keepingCapacity: true)
         activeEnglishPackTerms.removeAll(keepingCapacity: true)
@@ -723,6 +726,11 @@ final class VolleyInputController: IMKInputController {
             if !englishWordBuffer.isEmpty {
                 englishWordBuffer.removeLast()
             }
+            if let loc = lastEnglishCursorLocation, loc > 0 {
+                lastEnglishCursorLocation = loc - 1
+            } else {
+                lastEnglishCursorLocation = nil
+            }
             if englishWordBuffer.count >= 2 || (isEnglishGridExpanded && activeEnglishTab != .predictions) {
                 let expectedBuffer = englishWordBuffer
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.015) { [weak self] in
@@ -772,7 +780,7 @@ final class VolleyInputController: IMKInputController {
             clientBundleID: client.bundleIdentifier(),
             includeIDEs: VolleySettings.shared.passThroughTabInIDEs
         )
-        let cursorRect = currentCursorRect(for: client)
+        let cursorRect = currentCursorRect(for: client, isComposingMarkedText: englishWordIsMarked)
         EnglishPredictionPanelController.shared.update(
             typedPrefix: englishWordBuffer,
             predictions: activeEnglishPredictions,
@@ -857,6 +865,28 @@ final class VolleyInputController: IMKInputController {
             useUserMemory: settings.enableUserLearning
         )
         guard !preds.isEmpty else {
+            // If rapid Electron/WebView edits (Backspace/Return/cursor jump not forwarded to IMK)
+            // left stale prefix characters in `englishWordBuffer`, re-sync from actual text before cursor
+            // and retry once so predictions never silently stop appearing.
+            if !englishWordIsMarked,
+               englishWordBuffer.count >= 3,
+               let actualToken = extractTrailingEnglishTokenBeforeCursor(client: client),
+               actualToken != englishWordBuffer {
+                englishWordBuffer = actualToken
+                if actualToken.count >= 2 {
+                    let retryPreds = predictor.predictions(
+                        forPrefix: actualToken,
+                        limit: isEnglishGridExpanded ? 90 : max(1, settings.pageSize),
+                        useUserMemory: settings.enableUserLearning
+                    )
+                    if !retryPreds.isEmpty {
+                        activeEnglishPredictions = retryPreds
+                        highlightedEnglishIndex = 0
+                        showEnglishPredictionPanel(client: client)
+                        return
+                    }
+                }
+            }
             dismissEnglishPredictions(clearBuffer: false)
             return
         }
@@ -1423,15 +1453,18 @@ final class VolleyInputController: IMKInputController {
         let shouldOverrideToUpper = !capsOn && Self.manualEnglishMode && Self.manualEnglishUppercase
         let predictionActive = settings.enableEnglishPrediction && !IsSecureEventInputEnabled()
 
-        // Direct-commit English prediction (no markedText / no underline):
-        // Typed letters are inserted immediately; Tab/Esc/Up/Down act on the floating bar
-        // (via CGEventTap when Accessibility is enabled, with IMK fallback here).
-        if !predictionActive && (!englishWordBuffer.isEmpty || !activeEnglishPredictions.isEmpty) {
-            dismissEnglishPredictions(clearBuffer: true)
+        // English prediction mode:
+        // - When CGEventTap (Accessibility) is active: direct-commit without underline (global tap handles Tab/Esc/Arrows/Backspace).
+        // - When CGEventTap is inactive: universal macOS NSTextInputClient markedText composition so Tab/Esc/Backspace/Arrows
+        //   and exact caret positioning work reliably in EVERY macOS app (including Electron/Chromium/WebView) without Accessibility.
+        let useMarkedEnglish = englishWordIsMarked || !MacroExecutionManager.shared.isEventTapActive
+
+        if !predictionActive && (englishWordIsMarked || !englishWordBuffer.isEmpty || !activeEnglishPredictions.isEmpty) {
+            commitMarkedEnglishWordIfNeeded(client: client, recordForLearning: false)
         }
 
         let panelVisible = EnglishPredictionPanelController.shared.isVisible
-        if !englishWordBuffer.isEmpty || !activeEnglishPredictions.isEmpty || panelVisible {
+        if englishWordIsMarked || !englishWordBuffer.isEmpty || !activeEnglishPredictions.isEmpty || panelVisible {
             let itemCount = activeEnglishItemCount()
             let cols = max(1, VolleySettings.shared.pageSize)
             let pageStep = cols * EnglishPredictionViewModel.expandedVisibleRows
@@ -1456,12 +1489,12 @@ final class VolleyInputController: IMKInputController {
             }
 
             switch keyCode {
-            case 48: // Tab -> pass through in terminals (and optionally IDEs); commit elsewhere (IMK fallback)
+            case 48: // Tab -> pass through in terminals (and optionally IDEs); commit elsewhere
                 if TerminalAppDetector.shared.shouldPassThroughTab(
                     clientBundleID: client.bundleIdentifier(),
                     includeIDEs: VolleySettings.shared.passThroughTabInIDEs
                 ) {
-                    dismissEnglishPredictions(clearBuffer: true)
+                    commitMarkedEnglishWordIfNeeded(client: client, recordForLearning: true)
                     return false
                 }
                 if !hasShift && itemCount > 0 {
@@ -1469,18 +1502,31 @@ final class VolleyInputController: IMKInputController {
                     acceptActiveEnglishItem(at: idx, client: client)
                     return true
                 }
-                dismissEnglishPredictions(clearBuffer: true)
+                commitMarkedEnglishWordIfNeeded(client: client, recordForLearning: true)
                 return false
 
-            case 53: // Esc -> hide prediction bar while keeping committed letters intact
-                if itemCount > 0 || panelVisible {
-                    dismissEnglishPredictions(clearBuffer: true)
+            case 53: // Esc -> keep typed letters, remove underline if marked, hide prediction bar
+                if englishWordIsMarked || itemCount > 0 || panelVisible {
+                    commitMarkedEnglishWordIfNeeded(client: client, recordForLearning: false)
                     return true
                 }
                 dismissEnglishPredictions(clearBuffer: true)
                 return false
 
-            case 51: // Backspace -> let app delete natively; sync buffer here only when CGEventTap is inactive
+            case 51: // Backspace
+                if englishWordIsMarked {
+                    if !englishWordBuffer.isEmpty {
+                        englishWordBuffer.removeLast()
+                    }
+                    if englishWordBuffer.isEmpty {
+                        dismissEnglishPredictions(clearBuffer: true)
+                        clearMarkedText(client: client)
+                    } else {
+                        setMarkedText(englishWordBuffer, client: client)
+                        refreshEnglishPredictions(client: client)
+                    }
+                    return true
+                }
                 if !MacroExecutionManager.shared.isEventTapActive {
                     if !englishWordBuffer.isEmpty {
                         englishWordBuffer.removeLast()
@@ -1517,7 +1563,7 @@ final class VolleyInputController: IMKInputController {
                     showEnglishPredictionPanel(client: client)
                     return true
                 }
-                dismissEnglishPredictions(clearBuffer: true)
+                commitMarkedEnglishWordIfNeeded(client: client, recordForLearning: false)
                 return false
 
             case 126: // Up Arrow -> move up 1 row / collapse (IMK fallback)
@@ -1536,7 +1582,7 @@ final class VolleyInputController: IMKInputController {
                     showEnglishPredictionPanel(client: client)
                     return true
                 }
-                dismissEnglishPredictions(clearBuffer: true)
+                commitMarkedEnglishWordIfNeeded(client: client, recordForLearning: false)
                 return false
 
             case 123: // Left Arrow -> move left in expanded matrix (IMK fallback)
@@ -1545,7 +1591,7 @@ final class VolleyInputController: IMKInputController {
                     showEnglishPredictionPanel(client: client)
                     return true
                 }
-                dismissEnglishPredictions(clearBuffer: true)
+                commitMarkedEnglishWordIfNeeded(client: client, recordForLearning: false)
                 return false
 
             case 124: // Right Arrow -> move right in expanded matrix (IMK fallback)
@@ -1554,7 +1600,7 @@ final class VolleyInputController: IMKInputController {
                     showEnglishPredictionPanel(client: client)
                     return true
                 }
-                dismissEnglishPredictions(clearBuffer: true)
+                commitMarkedEnglishWordIfNeeded(client: client, recordForLearning: false)
                 return false
 
             case 27, 33: // `-` or `[` -> page up 5 rows when expanded (IMK fallback)
@@ -1573,17 +1619,23 @@ final class VolleyInputController: IMKInputController {
                 }
                 break
 
-            case 36, 76: // Return / Keypad Enter -> commit when expanded, else pass through
+            case 36, 76: // Return / Keypad Enter -> commit when expanded, else commit marked word and pass Enter through
                 if isEnglishGridExpanded && itemCount > 0 {
                     let idx = min(max(highlightedEnglishIndex, 0), itemCount - 1)
                     acceptActiveEnglishItem(at: idx, client: client)
                     return true
                 }
-                recordCompletedEnglishWordIfEligible()
-                dismissEnglishPredictions(clearBuffer: true)
+                commitMarkedEnglishWordIfNeeded(client: client, recordForLearning: true)
                 return false
 
-            case 49: // Space -> learn word, hide bar, pass straight through
+            case 49: // Space -> atomically commit marked word + space (or pass through in direct mode)
+                if englishWordIsMarked {
+                    recordCompletedEnglishWordIfEligible()
+                    let committed = englishWordBuffer + " "
+                    dismissEnglishPredictions(clearBuffer: true)
+                    insertCommittedText(committed, client: client)
+                    return true
+                }
                 recordCompletedEnglishWordIfEligible()
                 dismissEnglishPredictions(clearBuffer: true)
                 return false
@@ -1605,8 +1657,35 @@ final class VolleyInputController: IMKInputController {
             }
 
             if predictionActive {
-                // Commit immediately without underline so user never needs Space/Enter just to accept raw letters
+                if useMarkedEnglish {
+                    if englishWordBuffer.count >= 40 {
+                        let committed = englishWordBuffer + outputChar
+                        dismissEnglishPredictions(clearBuffer: true)
+                        insertCommittedText(committed, client: client)
+                        return true
+                    }
+                    englishWordBuffer.append(outputChar)
+                    englishWordIsMarked = true
+                    setMarkedText(englishWordBuffer, client: client)
+                    refreshEnglishPredictions(client: client)
+                    return true
+                }
+
+                let beforeSel = client.selectedRange()
+                syncEnglishWordBufferBeforeTyping(client: client, selectedRange: beforeSel, now: event.timestamp)
+
+                // Direct-commit mode (when CGEventTap is active): insert immediately without underline
                 insertCommittedText(outputChar, client: client)
+                lastEnglishKeystrokeTime = event.timestamp
+                let afterSel = client.selectedRange()
+                if afterSel.location != NSNotFound {
+                    lastEnglishCursorLocation = afterSel.location
+                } else if beforeSel.location != NSNotFound {
+                    lastEnglishCursorLocation = beforeSel.location + outputChar.utf16.count
+                } else {
+                    lastEnglishCursorLocation = nil
+                }
+
                 if englishWordBuffer.count >= 40 {
                     dismissEnglishPredictions(clearBuffer: true)
                     return true
@@ -1633,16 +1712,54 @@ final class VolleyInputController: IMKInputController {
            (!englishWordBuffer.isEmpty || ch == "_"),
            englishWordBuffer.count < 40,
            let predictor = VolleyEngineProvider.shared.englishPredictor {
-            let candidate = englishWordBuffer + String(ch)
-            if candidate == "_" || predictor.hasDomainPrefixMatch(for: candidate) {
-                insertCommittedText(String(ch), client: client)
-                englishWordBuffer = candidate
-                refreshEnglishPredictions(client: client)
-                return true
+            if useMarkedEnglish {
+                let candidate = englishWordBuffer + String(ch)
+                if candidate == "_" || predictor.hasDomainPrefixMatch(for: candidate) {
+                    englishWordBuffer = candidate
+                    englishWordIsMarked = true
+                    setMarkedText(englishWordBuffer, client: client)
+                    refreshEnglishPredictions(client: client)
+                    return true
+                }
+            } else {
+                let beforeSel = client.selectedRange()
+                syncEnglishWordBufferBeforeTyping(client: client, selectedRange: beforeSel, now: event.timestamp)
+                let candidate = englishWordBuffer + String(ch)
+                if candidate == "_" || predictor.hasDomainPrefixMatch(for: candidate) {
+                    insertCommittedText(String(ch), client: client)
+                    lastEnglishKeystrokeTime = event.timestamp
+                    let afterSel = client.selectedRange()
+                    if afterSel.location != NSNotFound {
+                        lastEnglishCursorLocation = afterSel.location
+                    } else if beforeSel.location != NSNotFound {
+                        lastEnglishCursorLocation = beforeSel.location + 1
+                    } else {
+                        lastEnglishCursorLocation = nil
+                    }
+                    englishWordBuffer = candidate
+                    refreshEnglishPredictions(client: client)
+                    return true
+                }
             }
         }
 
-        // Non-letter key while tracking an English word: learn on boundary, hide bar, pass straight through
+        // Non-letter key while tracking an English word
+        if englishWordIsMarked {
+            if isEnglishWordBoundaryKey(keyCode: keyCode, characters: event.characters) {
+                recordCompletedEnglishWordIfEligible()
+            }
+            if let chars = event.characters,
+               !chars.isEmpty,
+               chars.unicodeScalars.allSatisfy({ $0.value >= 32 && $0.value != 127 }) {
+                let committed = englishWordBuffer + chars
+                dismissEnglishPredictions(clearBuffer: true)
+                insertCommittedText(committed, client: client)
+                return true
+            }
+            commitMarkedEnglishWordIfNeeded(client: client, recordForLearning: false)
+            return false
+        }
+
         if !englishWordBuffer.isEmpty || !activeEnglishPredictions.isEmpty {
             if isEnglishWordBoundaryKey(keyCode: keyCode, characters: event.characters) {
                 recordCompletedEnglishWordIfEligible()
@@ -2215,7 +2332,7 @@ final class VolleyInputController: IMKInputController {
             activeSymbols = []
         }
 
-        let cursorRect = currentCursorRect(for: client)
+        let cursorRect = currentCursorRect(for: client, isComposingMarkedText: true)
         CandidatePanelController.shared.update(
             allCandidates: session.candidates,
             pageCandidates: session.pageCandidates,
@@ -2321,9 +2438,140 @@ final class VolleyInputController: IMKInputController {
         client.insertText(text, replacementRange: Self.notFoundRange)
     }
 
-    private func currentCursorRect(for client: IMKTextInput) -> NSRect {
+    /// Synchronizes `englishWordBuffer` against the actual client caret/text before appending a new keystroke.
+    /// Prevents stale buffer corruption when Electron/Chromium/Java apps consume Backspace, Return, Arrow,
+    /// Cmd+A+Delete, or mouse-click focus changes without forwarding them to IMK.
+    private func syncEnglishWordBufferBeforeTyping(
+        client: IMKTextInput,
+        selectedRange sel: NSRange,
+        now: TimeInterval
+    ) {
+        let elapsed = (lastEnglishKeystrokeTime > 0 && now >= lastEnglishKeystrokeTime)
+            ? (now - lastEnglishKeystrokeTime)
+            : .infinity
+
+        if sel.location != NSNotFound {
+            // Typing over a non-empty selection always starts a fresh word
+            if sel.length > 0 {
+                englishWordBuffer.removeAll(keepingCapacity: true)
+                lastEnglishCursorLocation = nil
+                return
+            }
+            // Cursor at offset 0 (e.g. after sending chat message, Cmd+A+Delete, or new box)
+            if sel.location == 0 {
+                if !englishWordBuffer.isEmpty && (elapsed >= 0.35 || englishWordBuffer.count >= 2) {
+                    englishWordBuffer.removeAll(keepingCapacity: true)
+                    lastEnglishCursorLocation = nil
+                }
+                return
+            }
+
+            // During rapid mid-word typing (< 350ms) in Electron/Chromium, attributedSubstring can lag
+            // 1 keystroke behind XPC insertText; keep our local buffer intact unless cursor clearly jumped.
+            let isRapidTyping = !englishWordBuffer.isEmpty && elapsed < 0.35
+            if isRapidTyping {
+                if let expected = lastEnglishCursorLocation, sel.location != expected {
+                    // Allow 1-char lag (sel.location == expected - 1) in async Electron renderers;
+                    // treat larger backward/forward jumps as real cursor movement.
+                    if sel.location < expected - 1 || sel.location > expected {
+                        if let token = extractTrailingEnglishTokenBeforeCursor(client: client, selectedRange: sel) {
+                            englishWordBuffer = token
+                        } else {
+                            englishWordBuffer.removeAll(keepingCapacity: true)
+                        }
+                    }
+                }
+                return
+            }
+
+            // Settled state (>= 350ms pause, or starting from empty buffer): trust actual text before cursor
+            if let token = extractTrailingEnglishTokenBeforeCursor(client: client, selectedRange: sel) {
+                englishWordBuffer = token
+                return
+            }
+
+            // Client doesn't implement attributedSubstring: fall back to cursor-offset delta & timeout
+            if let expected = lastEnglishCursorLocation, sel.location != expected {
+                if sel.location < expected {
+                    let deleted = expected - sel.location
+                    if deleted <= englishWordBuffer.count {
+                        englishWordBuffer.removeLast(deleted)
+                    } else {
+                        englishWordBuffer.removeAll(keepingCapacity: true)
+                    }
+                } else {
+                    englishWordBuffer.removeAll(keepingCapacity: true)
+                }
+            } else if !englishWordBuffer.isEmpty && elapsed > 2.0 {
+                englishWordBuffer.removeAll(keepingCapacity: true)
+            }
+            return
+        }
+
+        // Client does not expose selectedRange(): clear stale buffer after a pause
+        if !englishWordBuffer.isEmpty {
+            if elapsed > 1.8 || (activeEnglishPredictions.isEmpty && elapsed > 0.8) {
+                englishWordBuffer.removeAll(keepingCapacity: true)
+            }
+        }
+    }
+
+    private func extractTrailingEnglishTokenBeforeCursor(
+        client: IMKTextInput,
+        selectedRange existingSel: NSRange? = nil
+    ) -> String? {
+        let sel = existingSel ?? client.selectedRange()
+        guard sel.location != NSNotFound else { return nil }
+        if sel.location == 0 { return "" }
+
+        let lookback = min(sel.location, 40)
+        let range = NSRange(location: sel.location - lookback, length: lookback)
+        guard let text = client.attributedSubstring(from: range)?.string else {
+            return nil
+        }
+
+        var reversedChars: [Character] = []
+        for ch in text.reversed() {
+            if (ch.isASCII && (ch.isLetter || ch.isNumber))
+                || ch == "_" || ch == "-" || ch == "." || ch == ":" {
+                reversedChars.append(ch)
+            } else {
+                break
+            }
+        }
+        return String(reversedChars.reversed())
+    }
+
+    private func currentCursorRect(for client: IMKTextInput, isComposingMarkedText: Bool = false) -> NSRect {
         var lineRect = NSRect.zero
+        if !isComposingMarkedText {
+            let selected = client.selectedRange()
+            if selected.location != NSNotFound {
+                _ = client.attributes(forCharacterIndex: selected.location, lineHeightRectangle: &lineRect)
+                if Self.isUsableCursorRect(lineRect) {
+                    return lineRect
+                }
+                if selected.location > 0 {
+                    lineRect = .zero
+                    _ = client.attributes(forCharacterIndex: selected.location - 1, lineHeightRectangle: &lineRect)
+                    if Self.isUsableCursorRect(lineRect) {
+                        return lineRect
+                    }
+                }
+            }
+        }
+        lineRect = .zero
         _ = client.attributes(forCharacterIndex: 0, lineHeightRectangle: &lineRect)
-        return lineRect
+        return Self.isUsableCursorRect(lineRect) ? lineRect : .zero
+    }
+
+    private static func isUsableCursorRect(_ rect: NSRect) -> Bool {
+        guard rect.origin != .zero || rect.size != .zero else { return false }
+        guard rect.origin.x.isFinite && rect.origin.y.isFinite
+                && rect.size.width.isFinite && rect.size.height.isFinite else {
+            return false
+        }
+        let expanded = rect.insetBy(dx: -40, dy: -40)
+        return NSScreen.screens.contains { $0.frame.intersects(expanded) }
     }
 }

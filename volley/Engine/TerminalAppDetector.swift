@@ -68,7 +68,6 @@ public nonisolated final class TerminalAppDetector: @unchecked Sendable {
         "com.vscodium",
         "com.codeium.windsurf",
         "com.trae.",
-        "com.google.antigravity",
         "dev.zed.zed",
         "com.sublimetext",
         "org.eclipse.",

@@ -589,9 +589,19 @@ final class EnglishPredictionPanelController {
         }
     }
 
+    private func hasValidOnScreenRect(_ rect: NSRect) -> Bool {
+        guard rect.origin != .zero || rect.size != .zero else { return false }
+        guard rect.origin.x.isFinite && rect.origin.y.isFinite
+                && rect.size.width.isFinite && rect.size.height.isFinite else {
+            return false
+        }
+        let expanded = rect.insetBy(dx: -40, dy: -40)
+        return NSScreen.screens.contains { $0.frame.intersects(expanded) }
+    }
+
     private func targetVisibleFrame(near cursorRect: NSRect) -> NSRect {
         let anchorPoint: NSPoint
-        if cursorRect.origin == .zero && cursorRect.size == .zero {
+        if !hasValidOnScreenRect(cursorRect) {
             anchorPoint = NSEvent.mouseLocation
         } else {
             anchorPoint = cursorRect.origin
@@ -604,7 +614,7 @@ final class EnglishPredictionPanelController {
 
     private func computeOrigin(for size: NSSize, near cursorRect: NSRect) -> NSPoint {
         let anchorRect: NSRect
-        if cursorRect.origin == .zero && cursorRect.size == .zero {
+        if !hasValidOnScreenRect(cursorRect) {
             let mouse = NSEvent.mouseLocation
             anchorRect = NSRect(x: mouse.x, y: mouse.y, width: 1, height: 18)
         } else {
